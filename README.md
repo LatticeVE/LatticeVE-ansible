@@ -1,6 +1,6 @@
 # LatticeVE Ansible lab testbed
 
-This repository provisions a personal three-VM lab testbed for LatticeVE: one
+This repository provisions a three-VM lab testbed for LatticeVE: one
 controller (`lve-ctrl`), two compute hosts (`lve-host-1`, `lve-host-2`), and
 shared NFS storage exported from the controller. It is **not** a production
 deployment playbook.
@@ -29,6 +29,8 @@ deployment playbook.
   TLS key are kept root-only; it is not intended as a production identity
   provider.
 - NFSv4 (`2049/tcp`) is opened from the management subnet on the controller.
+- `ansible.cfg` sets `host_key_checking = False` and `inventory.ini.example`
+  uses `StrictHostKeyChecking=no` for ephemeral lab VMs.
 
 ## Prerequisites
 
@@ -78,9 +80,11 @@ deployment playbook.
 
 ## Running
 
-From this directory:
+Copy the example inventory and update `host_nic`, `host_mac`, and addresses in
+`inventory.ini` and `01-hypervisor.yml` to match your environment:
 
 ```bash
+cp inventory.ini.example inventory.ini
 ansible-playbook 01-hypervisor.yml
 ansible-playbook 02-latticeve.yml
 ```
@@ -100,6 +104,24 @@ ansible-playbook teardown.yml
 The teardown refuses to delete a VM's disks if the VM is still running after
 shutdown is requested.
 
+## Verifying the lab
+
+After `02-latticeve.yml` completes, check controller readiness, mint a short-lived
+admin JWT from `dev-idp`, and optionally run the live E2E suite from `../LatticeVE`:
+
+```bash
+curl -sf --cacert /tmp/latticeve-dist/lab-ca.crt https://192.168.1.190:8443/readyz
+
+TOKEN=$(ssh root@192.168.1.190 \
+  '/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 3600')
+
+LATTICEVE_E2E_CONFIRM=1 \
+LATTICEVE_E2E_URL=https://192.168.1.190:8443 \
+LATTICEVE_E2E_CA_FILE=/tmp/latticeve-dist/lab-ca.crt \
+LATTICEVE_E2E_TOKEN="$TOKEN" \
+  ../LatticeVE/scripts/test-live-e2e.sh
+```
+
 ## Notes
 
 - Addresses and paths are intentionally lab defaults in `inventory.ini` and in
@@ -112,3 +134,6 @@ shutdown is requested.
 - The dev IdP and Lab Root CA private keys in `/etc/latticeve/pki` are
   restricted to `root:root 0600`; the controller service reads only its runtime
   TLS and agent-CA material through group-readable files.
+- Compute hosts configure `ovn-bridge-mappings="physnet1:br-ex,external:br-ex"`
+  so provider networks work with both the Setup Wizard default (`physnet1`) and
+  legacy `external` mappings.
