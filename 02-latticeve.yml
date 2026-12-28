@@ -1,0 +1,862 @@
+---
+- name: Enable NFV Open vSwitch repository on all testbed VMs
+  hosts: latticeve
+  gather_facts: true
+  tasks:
+    - name: Install centos-release-nfv-openvswitch
+      ansible.builtin.dnf:
+        name: centos-release-nfv-openvswitch
+        state: present
+
+- name: Configure LatticeVE controller, PostgreSQL, OVN Central, and dev-idp
+  hosts: controller
+  gather_facts: true
+  vars:
+    ctrl_mgmt_ip: "10.88.0.10"
+    ctrl_lan_ip: "192.168.1.190"
+    idp_issuer: "https://127.0.0.1:9443"
+    api_audience: "latticeve-api"
+    latticeve_version: "0.1.0"
+    latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
+  tasks:
+    - name: Install PostgreSQL, OVN Central, and helper tools
+      ansible.builtin.dnf:
+        name:
+          - postgresql-server
+          - postgresql
+          - openvswitch3.5
+          - openvswitch-selinux-extra-policy
+          - ovn25.09-central
+          - ovn25.09
+          - openssl
+          - jq
+          - qemu-img
+          - nfs-utils
+          - e2fsprogs
+        state: present
+
+    - name: Format and mount /dev/vdb at /srv/nfs for shared VM and PVC storage
+      ansible.builtin.shell: |
+        set -e
+        if ! blkid /dev/vdb >/dev/null 2>&1; then
+          mkfs.xfs /dev/vdb
+        fi
+        mkdir -p /srv/nfs
+        grep -q '^/dev/vdb ' /etc/fstab || echo '/dev/vdb /srv/nfs xfs defaults 0 0' >> /etc/fstab
+        mountpoint -q /srv/nfs || mount /srv/nfs
+        mkdir -p /srv/nfs/latticeve-vms /srv/nfs/k8s-pvcs
+        chmod 0755 /srv/nfs/latticeve-vms
+        chmod 0777 /srv/nfs/k8s-pvcs
+      changed_when: false
+
+    - name: Configure NFSv4 exports on controller
+      ansible.builtin.copy:
+        dest: /etc/exports
+        mode: "0644"
+        content: |
+          /srv/nfs/latticeve-vms 10.88.0.0/24(rw,sync,no_root_squash,no_subtree_check)
+          /srv/nfs/k8s-pvcs 10.88.0.0/24(rw,sync,no_root_squash,no_subtree_check) 192.168.1.0/24(rw,sync,no_root_squash,no_subtree_check)
+      notify: Reload nfs exports
+
+    - name: Enable and start nfs-server
+      ansible.builtin.systemd:
+        name: nfs-server
+        enabled: true
+        state: started
+
+    - name: Check if PostgreSQL data directory is initialized
+      ansible.builtin.stat:
+        path: /var/lib/pgsql/data/PG_VERSION
+      register: pg_version
+
+    - name: Initialize PostgreSQL database cluster
+      ansible.builtin.command: /usr/bin/postgresql-setup --initdb
+      when: not pg_version.stat.exists
+
+    - name: Configure PostgreSQL listen_addresses
+      ansible.builtin.lineinfile:
+        path: /var/lib/pgsql/data/postgresql.conf
+        regexp: "^#?listen_addresses\\s*="
+        line: "listen_addresses = 'localhost,{{ ctrl_mgmt_ip }}'"
+      notify: Restart postgresql
+
+    - name: Configure PostgreSQL pg_hba.conf for scram-sha-256
+      ansible.builtin.copy:
+        dest: /var/lib/pgsql/data/pg_hba.conf
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        content: |
+          local   all             all                                     peer
+          host    all             all             127.0.0.1/32            scram-sha-256
+          host    all             all             ::1/128                 scram-sha-256
+          host    all             all             10.88.0.0/24            scram-sha-256
+      notify: Restart postgresql
+
+    - name: Enable and start PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Flush PostgreSQL handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure /etc/latticeve directories exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/latticeve, mode: "0755" }
+        - { path: /etc/latticeve/pki, mode: "0700" }
+        - { path: /etc/latticeve/idp, mode: "0700" }
+        - { path: /var/lib/latticeve, mode: "0755" }
+        - { path: /var/lib/latticeve/templates, mode: "0755" }
+
+    - name: Generate or read PostgreSQL password for latticeve role
+      ansible.builtin.shell: |
+        if [ ! -f /etc/latticeve/db.pass ]; then
+          openssl rand -hex 24 > /etc/latticeve/db.pass
+          chmod 0600 /etc/latticeve/db.pass
+        fi
+        cat /etc/latticeve/db.pass
+      register: db_pass_cmd
+      changed_when: false
+      no_log: true
+
+    - name: Create latticeve PostgreSQL role and databases
+      ansible.builtin.shell: |
+        PASS="{{ db_pass_cmd.stdout }}"
+        su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='latticeve'\"" | grep -q 1 || \
+          su - postgres -c "psql -c \"CREATE ROLE latticeve WITH LOGIN PASSWORD '${PASS}';\""
+        su - postgres -c "psql -c \"ALTER ROLE latticeve WITH PASSWORD '${PASS}';\""
+        su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='latticeve'\"" | grep -q 1 || \
+          su - postgres -c "psql -c \"CREATE DATABASE latticeve OWNER latticeve;\""
+        su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='latticeve_test'\"" | grep -q 1 || \
+          su - postgres -c "psql -c \"CREATE DATABASE latticeve_test OWNER latticeve;\""
+      changed_when: false
+      no_log: true
+
+    - name: Enable and start OVN Northd / Central
+      ansible.builtin.systemd:
+        name: ovn-northd
+        enabled: true
+        state: started
+
+    - name: Configure OVN NB/SB listener connections on management IP
+      ansible.builtin.shell: |
+        ovn-nbctl set-connection ptcp:6641:{{ ctrl_mgmt_ip }}
+        ovn-sbctl set-connection ptcp:6642:{{ ctrl_mgmt_ip }}
+      changed_when: false
+
+    - name: Generate Lab Root CA if absent
+      ansible.builtin.shell: |
+        if [ ! -f /etc/latticeve/pki/lab-ca.crt ]; then
+          openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
+            -keyout /etc/latticeve/pki/lab-ca.key \
+            -out /etc/latticeve/pki/lab-ca.crt \
+            -subj "/CN=LatticeVE Lab Root CA"
+          chmod 0600 /etc/latticeve/pki/lab-ca.key
+          chmod 0644 /etc/latticeve/pki/lab-ca.crt
+        fi
+
+    - name: Trust Lab Root CA on controller
+      ansible.builtin.copy:
+        src: /etc/latticeve/pki/lab-ca.crt
+        dest: /etc/pki/ca-trust/source/anchors/latticeve-lab-ca.crt
+        remote_src: true
+        mode: "0644"
+      register: ca_trust
+
+    - name: Update CA trust store
+      ansible.builtin.command: update-ca-trust
+      when: ca_trust.changed
+
+    - name: Generate controller TLS certificate with SANs
+      ansible.builtin.shell: |
+        if [ ! -f /etc/latticeve/pki/server.crt ]; then
+          cat > /etc/latticeve/pki/server.ext <<'EOF'
+        basicConstraints=CA:FALSE
+        keyUsage=digitalSignature,keyEncipherment
+        extendedKeyUsage=serverAuth
+        subjectAltName=IP:{{ ctrl_lan_ip }},IP:{{ ctrl_mgmt_ip }},IP:127.0.0.1,DNS:lve-ctrl
+        EOF
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout /etc/latticeve/pki/server.key \
+            -out /etc/latticeve/pki/server.csr \
+            -subj "/CN=lve-ctrl"
+          openssl x509 -req -in /etc/latticeve/pki/server.csr \
+            -CA /etc/latticeve/pki/lab-ca.crt -CAkey /etc/latticeve/pki/lab-ca.key -CAcreateserial \
+            -out /etc/latticeve/pki/server.crt -days 825 -sha256 -extfile /etc/latticeve/pki/server.ext
+          cat /etc/latticeve/pki/lab-ca.crt >> /etc/latticeve/pki/server.crt
+          chmod 0600 /etc/latticeve/pki/server.key
+          chmod 0644 /etc/latticeve/pki/server.crt
+        fi
+
+    - name: Ensure controller TLS certificate bundle includes Lab Root CA
+      ansible.builtin.shell: |
+        set -euo pipefail
+        certs=$(grep -c 'BEGIN CERTIFICATE' /etc/latticeve/pki/server.crt || true)
+        if [ "$certs" -lt 2 ]; then
+          cat /etc/latticeve/pki/lab-ca.crt >> /etc/latticeve/pki/server.crt
+          echo changed
+        fi
+      register: controller_cert_chain
+      changed_when: "'changed' in controller_cert_chain.stdout"
+      notify: Restart latticeve
+
+    - name: Generate dev-idp TLS certificate
+      ansible.builtin.shell: |
+        if [ ! -f /etc/latticeve/pki/idp.crt ]; then
+          cat > /etc/latticeve/pki/idp.ext <<'EOF'
+        basicConstraints=CA:FALSE
+        keyUsage=digitalSignature,keyEncipherment
+        extendedKeyUsage=serverAuth
+        subjectAltName=IP:127.0.0.1,DNS:localhost
+        EOF
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout /etc/latticeve/pki/idp.key \
+            -out /etc/latticeve/pki/idp.csr \
+            -subj "/CN=localhost"
+          openssl x509 -req -in /etc/latticeve/pki/idp.csr \
+            -CA /etc/latticeve/pki/lab-ca.crt -CAkey /etc/latticeve/pki/lab-ca.key -CAcreateserial \
+            -out /etc/latticeve/pki/idp.crt -days 825 -sha256 -extfile /etc/latticeve/pki/idp.ext
+          chmod 0600 /etc/latticeve/pki/idp.key
+        fi
+
+    - name: Ensure /tmp/latticeve-rpms directory exists
+      ansible.builtin.file:
+        path: /tmp/latticeve-rpms
+        state: directory
+        mode: "0755"
+
+    - name: Copy latticeve controller RPM to controller
+      ansible.builtin.copy:
+        src: "{{ latticeve_rpm_dir }}/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+        dest: "/tmp/latticeve-rpms/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+        mode: "0644"
+
+    - name: Install latticeve controller RPM
+      ansible.builtin.dnf:
+        name: "/tmp/latticeve-rpms/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+        disable_gpg_check: true
+        state: present
+      notify: Restart latticeve
+
+    - name: Remove legacy controller systemd override and /usr/local/bin binary
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop:
+        - { path: /etc/systemd/system/latticeve.service }
+        - { path: /usr/local/bin/latticeve }
+      notify: Restart latticeve
+
+    - name: Check if local latticeve-dev-idp binary exists
+      ansible.builtin.stat:
+        path: /tmp/latticeve-dist/latticeve-dev-idp
+      delegate_to: localhost
+      register: dev_idp_local
+
+    - name: Copy latticeve-dev-idp binary when present locally
+      ansible.builtin.copy:
+        src: /tmp/latticeve-dist/latticeve-dev-idp
+        dest: /usr/local/bin/latticeve-dev-idp
+        mode: "0755"
+      when: dev_idp_local.stat.exists
+      notify: Restart latticeve-dev-idp
+
+    - name: Check if /usr/local/bin/latticeve-dev-idp exists on controller
+      ansible.builtin.stat:
+        path: /usr/local/bin/latticeve-dev-idp
+      register: dev_idp_remote
+
+    - name: Restore SELinux context on /usr/local/bin/latticeve-dev-idp
+      ansible.builtin.command: restorecon -v /usr/local/bin/latticeve-dev-idp
+      when: dev_idp_remote.stat.exists
+      changed_when: false
+
+    - name: Initialize dev-idp keypair
+      ansible.builtin.command: /usr/local/bin/latticeve-dev-idp init /etc/latticeve/idp
+      args:
+        creates: /etc/latticeve/idp/idp.key.json
+
+    - name: Install latticeve-dev-idp systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/latticeve-dev-idp.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=LatticeVE Dev JWKS IdP
+          After=network-online.target
+
+          [Service]
+          ExecStart=/usr/local/bin/latticeve-dev-idp serve /etc/latticeve/idp 127.0.0.1:9443 /etc/latticeve/pki/idp.crt /etc/latticeve/pki/idp.key
+          Restart=always
+          RestartSec=2
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart latticeve-dev-idp
+
+    - name: Enable and start latticeve-dev-idp
+      ansible.builtin.systemd:
+        name: latticeve-dev-idp
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Initialize LatticeVE host-agent CA if absent
+      ansible.builtin.command: /usr/bin/latticeve agent-ca init /etc/latticeve/pki/agent-ca
+      args:
+        creates: /etc/latticeve/pki/agent-ca/host-agent-ca.crt
+
+    - name: Generate or read LatticeVE secret key
+      ansible.builtin.shell: |
+        if [ ! -f /etc/latticeve/secret.key ]; then
+          openssl rand -hex 32 > /etc/latticeve/secret.key
+          chmod 0600 /etc/latticeve/secret.key
+        fi
+        cat /etc/latticeve/secret.key
+      register: secret_key_cmd
+      changed_when: false
+      no_log: true
+
+    - name: Write auth-providers.json
+      ansible.builtin.copy:
+        dest: /etc/latticeve/auth-providers.json
+        owner: root
+        group: latticeve
+        mode: "0640"
+        content: |
+          [
+            {
+              "name": "dev-idp",
+              "type": "jwt",
+              "issuer": "{{ idp_issuer }}",
+              "audience": "{{ api_audience }}",
+              "jwks_url": "{{ idp_issuer }}/jwks.json"
+            }
+          ]
+      notify: Restart latticeve
+
+    - name: Write controller environment file
+      ansible.builtin.copy:
+        dest: /etc/latticeve/controller.env
+        owner: root
+        group: latticeve
+        mode: "0640"
+        content: |
+          LATTICEVE_DATABASE_URL=postgres://latticeve:{{ db_pass_cmd.stdout }}@127.0.0.1:5432/latticeve?sslmode=disable
+          LATTICEVE_LISTEN=0.0.0.0:8443
+          LATTICEVE_SECRET_KEY={{ secret_key_cmd.stdout }}
+          LATTICEVE_TLS_CERT_FILE=/etc/latticeve/pki/server.crt
+          LATTICEVE_TLS_KEY_FILE=/etc/latticeve/pki/server.key
+          LATTICEVE_AGENT_CA_CERT_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.crt
+          LATTICEVE_AGENT_CA_KEY_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.key
+          LATTICEVE_AUTH_PROVIDERS_FILE=/etc/latticeve/auth-providers.json
+          LATTICEVE_OVN_NB_DB=tcp:{{ ctrl_mgmt_ip }}:6641
+          LATTICEVE_TEMPLATE_STORE_DIR=/var/lib/latticeve/templates
+          LATTICEVE_PUBLIC_URL=https://{{ ctrl_lan_ip }}:8443
+          LATTICEVE_HOST_UNREACHABLE_AFTER=30s
+          LATTICEVE_HA_FAILOVER_DELAY=90s
+          LATTICEVE_CONTROLLER_ID=lve-ctrl-1
+      notify: Restart latticeve
+      no_log: true
+
+    - name: Ensure /etc/latticeve directory permissions for latticeve group
+      ansible.builtin.file:
+        path: /etc/latticeve
+        state: directory
+        owner: root
+        group: latticeve
+        mode: "0750"
+
+    - name: Restrict PKI directory ownership for latticeve service
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: latticeve
+        mode: "0750"
+      loop:
+        - /etc/latticeve/pki
+        - /etc/latticeve/pki/agent-ca
+
+    - name: Keep CA and dev-IdP private keys root-only
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: file
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - /etc/latticeve/pki/lab-ca.key
+        - /etc/latticeve/pki/idp.key
+
+    - name: Grant controller read access to runtime TLS and agent CA material
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: file
+        owner: root
+        group: latticeve
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/latticeve/pki/server.key, mode: "0640" }
+        - { path: /etc/latticeve/pki/server.crt, mode: "0644" }
+        - { path: /etc/latticeve/pki/agent-ca/host-agent-ca.key, mode: "0640" }
+        - { path: /etc/latticeve/pki/agent-ca/host-agent-ca.crt, mode: "0644" }
+        - { path: /etc/latticeve/pki/lab-ca.crt, mode: "0644" }
+
+    - name: Ensure /var/lib/latticeve is owned by latticeve
+      ansible.builtin.file:
+        path: /var/lib/latticeve
+        state: directory
+        recurse: true
+        owner: latticeve
+        group: latticeve
+
+    - name: Run LatticeVE database migrations
+      ansible.builtin.shell: |
+        set -a
+        source /etc/latticeve/controller.env
+        set +a
+        /usr/bin/latticeve migrate
+      changed_when: false
+
+    - name: Bootstrap initial system_admin principal in PostgreSQL
+      ansible.builtin.shell: |
+        set -a
+        source /etc/latticeve/controller.env
+        set +a
+        psql -v ON_ERROR_STOP=1 "$LATTICEVE_DATABASE_URL" <<'SQL'
+        WITH p AS (
+          INSERT INTO latticeve.principals (id, issuer, subject, principal_type)
+          VALUES (gen_random_uuid(), '{{ idp_issuer }}', 'admin', 'user')
+          ON CONFLICT (issuer, subject) DO UPDATE SET principal_type = EXCLUDED.principal_type
+          RETURNING id
+        )
+        INSERT INTO latticeve.system_role_bindings (principal_id, role)
+        SELECT id, 'system_admin' FROM p
+        ON CONFLICT (principal_id, role) DO NOTHING;
+        SQL
+      changed_when: false
+
+    - name: Configure firewalld on controller
+      ansible.builtin.shell: |
+        set -e
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --add-port=8443/tcp --permanent
+          firewall-cmd --add-rich-rule='rule family="ipv4" source address="10.88.0.0/24" port protocol="tcp" port="6641" accept' --permanent
+          firewall-cmd --add-rich-rule='rule family="ipv4" source address="10.88.0.0/24" port protocol="tcp" port="6642" accept' --permanent
+          firewall-cmd --add-rich-rule='rule family="ipv4" source address="10.88.0.0/24" port protocol="tcp" port="5432" accept' --permanent
+          firewall-cmd --add-rich-rule='rule family="ipv4" source address="10.88.0.0/24" port protocol="tcp" port="2049" accept' --permanent
+          firewall-cmd --reload
+        fi
+      changed_when: false
+
+    - name: Enable and start latticeve controller
+      ansible.builtin.systemd:
+        name: latticeve
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Flush controller handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for controller readiness
+      ansible.builtin.command:
+        argv:
+          - curl
+          - -sf
+          - --max-time
+          - "5"
+          - --cacert
+          - /etc/latticeve/pki/lab-ca.crt
+          - https://127.0.0.1:8443/readyz
+      register: controller_ready
+      until: controller_ready.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Fetch Lab CA and Agent CA to local /tmp/latticeve-dist
+      ansible.builtin.fetch:
+        src: "{{ item.src }}"
+        dest: "/tmp/latticeve-dist/{{ item.dest }}"
+        flat: true
+      loop:
+        - { src: /etc/latticeve/pki/lab-ca.crt, dest: lab-ca.crt }
+        - { src: /etc/latticeve/pki/agent-ca/host-agent-ca.crt, dest: agent-ca.crt }
+
+  handlers:
+    - name: Restart postgresql
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    - name: Restart latticeve
+      ansible.builtin.systemd:
+        name: latticeve
+        daemon_reload: true
+        state: restarted
+
+    - name: Restart latticeve-dev-idp
+      ansible.builtin.systemd:
+        name: latticeve-dev-idp
+        daemon_reload: true
+        state: restarted
+
+    - name: Reload nfs exports
+      ansible.builtin.command: exportfs -ra
+
+- name: Configure compute hosts (KVM, OVS/OVN, and latticeve-agent)
+  hosts: compute
+  gather_facts: true
+  vars:
+    ctrl_mgmt_ip: "10.88.0.10"
+    latticeve_version: "0.1.0"
+    firecracker_version: "1.19.0"
+    latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
+    firecracker_kernel_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
+    firecracker_kernel_local: "{{ lookup('env', 'LATTICEVE_FIRECRACKER_KERNEL_LOCAL') or '/tmp/fc-kernel/vmlinux-6.1.155-k8s' }}"
+  tasks:
+    - name: Install KVM, libvirt, OVS/OVN host, and ISO tools
+      ansible.builtin.dnf:
+        name:
+          - qemu-kvm
+          - libvirt-daemon-kvm
+          - libvirt-client
+          - qemu-img
+          - xorriso
+          - nfs-utils
+          - openvswitch3.5
+          - openvswitch-selinux-extra-policy
+          - ovn25.09-host
+          - ovn25.09
+        state: present
+
+    - name: Enable and start libvirtd, openvswitch, and ovn-controller
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - libvirtd
+        - openvswitch
+        - ovn-controller
+
+    - name: Configure OVS br-ex and OVN chassis
+      ansible.builtin.shell: |
+        set -e
+        EXT_NIC=$(ip -o link show | awk '/52:54:00:88:01:/ {gsub(":", "", $2); print $2; exit}')
+        if [ -z "$EXT_NIC" ]; then
+          echo "Could not find external NIC" >&2
+          exit 1
+        fi
+        nmcli dev set "$EXT_NIC" managed no || true
+        ip link set "$EXT_NIC" up
+        ovs-vsctl --may-exist add-br br-ex
+        ovs-vsctl --may-exist add-port br-ex "$EXT_NIC"
+        ip link set br-ex up
+        ovs-vsctl set open . external-ids:system-id="{{ inventory_hostname }}"
+        ovs-vsctl set open . external-ids:ovn-remote="tcp:{{ ctrl_mgmt_ip }}:6642"
+        ovs-vsctl set open . external-ids:ovn-encap-type="geneve"
+        ovs-vsctl set open . external-ids:ovn-encap-ip="{{ ansible_host }}"
+        ovs-vsctl set open . external-ids:ovn-bridge-mappings="physnet1:br-ex"
+      changed_when: false
+
+    - name: Open OVN Geneve port 6081/udp from management subnet
+      ansible.builtin.shell: |
+        set -e
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --add-rich-rule='rule family="ipv4" source address="10.88.0.0/24" port protocol="udp" port="6081" accept' --permanent
+          firewall-cmd --reload
+        fi
+      changed_when: false
+
+    - name: Wait for OVN br-int bridge to appear
+      ansible.builtin.command: ovs-vsctl br-exists br-int
+      register: br_int
+      retries: 15
+      delay: 2
+      until: br_int.rc == 0
+      changed_when: false
+
+    - name: Create LatticeVE directories with QEMU-traversable permissions
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/latticeve, mode: "0755" }
+        - { path: /etc/latticeve/pki, mode: "0700" }
+        - { path: /var/lib/latticeve, mode: "0711" }
+        - { path: /var/lib/latticeve/pools, mode: "0711" }
+        - { path: /var/lib/latticeve/pools/shared, mode: "0755" }
+
+    - name: Allow QEMU to use NFS storage under SELinux
+      ansible.builtin.command: setsebool -P virt_use_nfs 1
+      changed_when: false
+
+    - name: Mount shared NFSv4 VM pool on compute hosts
+      ansible.builtin.shell: |
+        set -e
+        ENTRY="{{ ctrl_mgmt_ip }}:/srv/nfs/latticeve-vms /var/lib/latticeve/pools/shared nfs4 vers=4.2,hard,timeo=150,retrans=3,_netdev 0 0"
+        grep -qF "/var/lib/latticeve/pools/shared" /etc/fstab || echo "$ENTRY" >> /etc/fstab
+        mountpoint -q /var/lib/latticeve/pools/shared || mount /var/lib/latticeve/pools/shared
+      changed_when: false
+
+    - name: Ensure /tmp/latticeve-rpms directory exists on compute hosts
+      ansible.builtin.file:
+        path: /tmp/latticeve-rpms
+        state: directory
+        mode: "0755"
+
+    - name: Copy latticeve-agent and latticeve-firecracker RPMs
+      ansible.builtin.copy:
+        src: "{{ latticeve_rpm_dir }}/{{ item }}"
+        dest: "/tmp/latticeve-rpms/{{ item }}"
+        mode: "0644"
+      loop:
+        - "latticeve-agent-{{ latticeve_version }}-1.x86_64.rpm"
+        - "latticeve-firecracker-{{ firecracker_version }}-1.x86_64.rpm"
+
+    - name: Install latticeve-agent and latticeve-firecracker RPMs
+      ansible.builtin.dnf:
+        name:
+          - "/tmp/latticeve-rpms/latticeve-agent-{{ latticeve_version }}-1.x86_64.rpm"
+          - "/tmp/latticeve-rpms/latticeve-firecracker-{{ firecracker_version }}-1.x86_64.rpm"
+        disable_gpg_check: true
+        state: present
+      register: agent_rpm_install
+
+    - name: Remove legacy agent systemd unit override
+      ansible.builtin.file:
+        path: /etc/systemd/system/latticeve-agent.service
+        state: absent
+      register: legacy_agent_unit
+
+    - name: Remove legacy /usr/local/bin agent and firecracker binaries
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/latticeve-agent
+        - /usr/local/bin/firecracker
+        - /usr/local/bin/jailer
+
+    - name: Check for locally built custom Firecracker kernel
+      ansible.builtin.stat:
+        path: "{{ firecracker_kernel_local }}"
+      delegate_to: localhost
+      register: firecracker_local_kernel
+
+    - name: Install custom Firecracker kernel on compute host
+      ansible.builtin.copy:
+        src: "{{ firecracker_kernel_local }}"
+        dest: /var/lib/latticeve/firecracker/vmlinux
+        owner: root
+        group: root
+        mode: "0644"
+      when: firecracker_local_kernel.stat.exists | default(false)
+
+    - name: Warn when using stock Firecracker kernel
+      ansible.builtin.debug:
+        msg: >-
+          Using stock Firecracker kernel {{ firecracker_kernel_url }}; it lacks the
+          BTF/Cilium options from LatticeVE-k3s-images/build-kernel.sh. Build the
+          custom kernel and keep vmlinux-6.1.155-k8s at {{ firecracker_kernel_local }}
+          (or set LATTICEVE_FIRECRACKER_KERNEL_LOCAL) before running Cilium clusters
+          on Firecracker.
+      when: not (firecracker_local_kernel.stat.exists | default(false))
+
+    - name: Download stock Firecracker 6.1 guest kernel atomically
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mkdir -p /var/lib/latticeve/firecracker
+        dest=/var/lib/latticeve/firecracker/vmlinux
+        if [ -s "$dest" ]; then
+          exit 0
+        fi
+        tmp=$(mktemp /var/lib/latticeve/firecracker/.vmlinux.XXXXXX)
+        cleanup() { rm -f "$tmp"; }
+        trap cleanup EXIT
+        curl -fL --connect-timeout 10 --retry 3 -o "$tmp" "{{ firecracker_kernel_url }}"
+        [ -s "$tmp" ]
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dest"
+      changed_when: false
+      when: not (firecracker_local_kernel.stat.exists | default(false))
+
+    - name: Copy lab-ca.crt and agent-ca.crt
+      ansible.builtin.copy:
+        src: "/tmp/latticeve-dist/{{ item }}"
+        dest: "/etc/latticeve/pki/{{ item }}"
+        mode: "0644"
+      loop:
+        - lab-ca.crt
+        - agent-ca.crt
+
+    - name: Trust Lab Root CA on compute host
+      ansible.builtin.copy:
+        src: /etc/latticeve/pki/lab-ca.crt
+        dest: /etc/pki/ca-trust/source/anchors/latticeve-lab-ca.crt
+        remote_src: true
+        mode: "0644"
+      register: compute_ca_trust
+
+    - name: Update CA trust store on compute host
+      ansible.builtin.command: update-ca-trust
+      when: compute_ca_trust.changed
+
+- name: Bootstrap Zone, Storage Pool, and Host Enrollment
+  hosts: controller
+  gather_facts: false
+  tasks:
+    - name: Ensure zone-1, local-default pool, and compute hosts exist
+      ansible.builtin.shell: |
+        set -euo pipefail
+        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 600)
+        API="https://127.0.0.1:8443"
+        CA="/etc/latticeve/pki/lab-ca.crt"
+
+        ZONE_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones" | jq -r '.zones[] | select(.name=="zone-1") | .id' | head -n1)
+        if [ -z "$ZONE_ID" ]; then
+          ZONE_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"name":"zone-1","description":"Lab Zone"}' "$API/api/v1/zones" | jq -r '.zone.id')
+        fi
+
+        POOL_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/storage-pools" | jq -r '.storage_pools[] | select(.name=="shared-nfs") | .id' | head -n1)
+        if [ -z "$POOL_ID" ]; then
+          POOL_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"name":"shared-nfs","backend":"nfs","shared":true,"capacity_bytes":268435456000}' "$API/api/v1/zones/$ZONE_ID/storage-pools" | jq -r '.storage_pool.id')
+        fi
+
+        HOSTS_JSON=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/hosts")
+        TOKENS_JSON="{}"
+        for H in lve-host-1:10.88.0.11 lve-host-2:10.88.0.12; do
+          NAME="${H%%:*}"
+          IP="${H##*:}"
+          HOST_ID=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "$NAME" '[.hosts[] | select(.name == $name) | .id] | first // ""')
+          if [ -z "$HOST_ID" ]; then
+            JOIN=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+              -d "{\"name\":\"$NAME\",\"management_address\":\"$IP\"}" \
+              "$API/api/v1/zones/$ZONE_ID/hosts/join" | jq -er '.enrollment_token')
+          else
+            JOIN=""
+          fi
+          TOKENS_JSON=$(printf '%s' "$TOKENS_JSON" | jq --arg k "$NAME" --arg v "$JOIN" '. + {($k): $v}')
+        done
+
+        jq -n --arg zone_id "$ZONE_ID" --arg pool_id "$POOL_ID" --argjson tokens "$TOKENS_JSON" \
+          '{zone_id: $zone_id, pool_id: $pool_id, tokens: $tokens}'
+      register: bootstrap_out
+      changed_when: false
+      no_log: true
+
+    - name: Save bootstrap facts
+      ansible.builtin.set_fact:
+        lve_bootstrap: "{{ bootstrap_out.stdout | from_json }}"
+      no_log: true
+
+- name: Enroll and start latticeve-agent on compute hosts
+  hosts: compute
+  gather_facts: false
+  vars:
+    ctrl_mgmt_ip: "10.88.0.10"
+    ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
+    latticeve_version: "0.1.0"
+    pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
+    enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
+  tasks:
+    - name: Check if agent certificate exists
+      ansible.builtin.stat:
+        path: /etc/latticeve/pki/agent.crt
+      register: agent_cert
+
+    - name: Check if agent key exists
+      ansible.builtin.stat:
+        path: /etc/latticeve/pki/agent.key
+      register: agent_key
+
+    - name: Reissue enrollment token for an existing discovered host
+      when: (not agent_cert.stat.exists or not agent_key.stat.exists) and (enroll_token | length == 0)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 600)
+        API="https://127.0.0.1:8443"
+        CA="/etc/latticeve/pki/lab-ca.crt"
+        ZONE_ID="{{ hostvars['lve-ctrl']['lve_bootstrap']['zone_id'] }}"
+        HOSTS_JSON=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/hosts")
+        HOST_ID=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "{{ inventory_hostname }}" '[.hosts[] | select(.name == $name) | .id] | first // ""')
+        HOST_STATE=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "{{ inventory_hostname }}" '[.hosts[] | select(.name == $name) | .state] | first // ""')
+        if [ -z "$HOST_ID" ]; then
+          echo "host {{ inventory_hostname }} is not registered in zone $ZONE_ID" >&2
+          exit 1
+        fi
+        if [ "$HOST_STATE" != "discovered" ]; then
+          echo "host {{ inventory_hostname }} is in state $HOST_STATE; reset it to discovered before re-enrollment" >&2
+          exit 1
+        fi
+        curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -X POST \
+          "$API/api/v1/zones/$ZONE_ID/hosts/$HOST_ID/enrollment" | jq -er '.token'
+      delegate_to: lve-ctrl
+      register: reissued_enroll_token
+      changed_when: false
+      no_log: true
+
+    - name: Select host enrollment token
+      ansible.builtin.set_fact:
+        agent_enroll_token: "{{ enroll_token if (enroll_token | length > 0) else (reissued_enroll_token.stdout | default('') | trim) }}"
+      no_log: true
+
+    - name: Fail when missing agent credentials need an enrollment token
+      ansible.builtin.fail:
+        msg: >-
+          /etc/latticeve/pki/agent.crt or agent.key is missing, but the controller
+          did not issue an enrollment token. Recover the host by returning it to
+          discovered state before rerunning enrollment.
+      when: (not agent_cert.stat.exists or not agent_key.stat.exists) and (agent_enroll_token | length == 0)
+
+    - name: Enroll host agent with controller
+      when: not agent_cert.stat.exists or not agent_key.stat.exists
+      ansible.builtin.shell: |
+        set -e
+        export LATTICEVE_CONTROLLER_URL="{{ ctrl_url }}"
+        export LATTICEVE_CONTROLLER_CA_FILE="/etc/latticeve/pki/lab-ca.crt"
+        export LATTICEVE_AGENT_CA_CERT_FILE="/etc/latticeve/pki/agent-ca.crt"
+        export LATTICEVE_AGENT_ENROLLMENT_TOKEN="{{ agent_enroll_token }}"
+        export LATTICEVE_AGENT_CERT_FILE="/etc/latticeve/pki/agent.crt"
+        export LATTICEVE_AGENT_KEY_FILE="/etc/latticeve/pki/agent.key"
+        /usr/bin/latticeve-agent enroll
+      no_log: true
+
+    - name: Write agent environment file
+      ansible.builtin.copy:
+        dest: /etc/latticeve/agent.env
+        mode: "0600"
+        content: |
+          LATTICEVE_CONTROLLER_URL={{ ctrl_url }}
+          LATTICEVE_CONTROLLER_CA_FILE=/etc/latticeve/pki/lab-ca.crt
+          LATTICEVE_AGENT_CA_CERT_FILE=/etc/latticeve/pki/agent-ca.crt
+          LATTICEVE_AGENT_CERT_FILE=/etc/latticeve/pki/agent.crt
+          LATTICEVE_AGENT_KEY_FILE=/etc/latticeve/pki/agent.key
+          LATTICEVE_AGENT_VERSION={{ latticeve_version }}
+          LATTICEVE_AGENT_HEARTBEAT_INTERVAL=10s
+          LATTICEVE_AGENT_SELF_FENCE_AFTER=60s
+          LATTICEVE_AGENT_STORAGE_POOLS={{ pool_id }}=/var/lib/latticeve/pools/shared
+          LATTICEVE_FIRECRACKER_BIN=/usr/bin/firecracker
+          LATTICEVE_FIRECRACKER_JAILER_BIN=/usr/bin/jailer
+          LATTICEVE_FIRECRACKER_CHROOT_BASE=/srv/jailer
+          LATTICEVE_FIRECRACKER_KERNEL=/var/lib/latticeve/firecracker/vmlinux
+      register: agent_env_copy
+
+    - name: Enable, start, or restart latticeve-agent
+      ansible.builtin.systemd:
+        name: latticeve-agent
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if ((agent_rpm_install is defined and agent_rpm_install.changed) or (legacy_agent_unit is defined and legacy_agent_unit.changed) or agent_env_copy.changed) else 'started' }}"

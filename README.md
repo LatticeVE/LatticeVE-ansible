@@ -1,0 +1,114 @@
+# LatticeVE Ansible lab testbed
+
+This repository provisions a personal three-VM lab testbed for LatticeVE: one
+controller (`lve-ctrl`), two compute hosts (`lve-host-1`, `lve-host-2`), and
+shared NFS storage exported from the controller. It is **not** a production
+deployment playbook.
+
+## Scope and lab-only choices
+
+- `01-hypervisor.yml` targets an AlmaLinux/RHEL-family KVM host using `dnf`,
+  NetworkManager (`nmcli`), firewalld, libvirt, and xorriso. Review the VM specs,
+  NIC names, MACs, and addresses in the playbook and `inventory.ini` before
+  running it. The bridge migration temporarily drops the hypervisor uplink.
+- Nested virtualization must be enabled on the hypervisor so compute VMs expose
+  `/dev/kvm` (`kvm_intel.nested=1` / `kvm_amd.nested=1`); the playbook verifies
+  `/dev/kvm` inside compute VMs.
+- NFS exports use `no_root_squash` so QEMU can create VM disks on the shared
+  pool. Access is limited to the lab management and LAN subnets.
+- OVN uses plaintext TCP connections on the management network (`6641/tcp`,
+  `6642/tcp`) and plaintext Geneve (`6081/udp`). Firewalld rules restrict these
+  ports to `10.88.0.0/24`, and PostgreSQL listens on the management IP with
+  `scram-sha-256`. Do not expose this network to untrusted hosts.
+- The controller and dev IdP use a self-signed lab root CA generated under
+  `/etc/latticeve/pki`. The controller certificate file contains the leaf plus
+  the lab CA so Firecracker k3s callback verification can trust it via MMDS.
+  Local RPMs are installed with GPG checking disabled; they are lab builds, not
+  signed release artifacts.
+- `tools/dev-idp` is a local JWKS test IdP for the lab. Its signing key and
+  TLS key are kept root-only; it is not intended as a production identity
+  provider.
+- NFSv4 (`2049/tcp`) is opened from the management subnet on the controller.
+
+## Prerequisites
+
+- An AlmaLinux/RHEL-family KVM host reachable as `pve-host` in `inventory.ini`,
+  and AlmaLinux 10 cloud images/rollout as defined in `01-hypervisor.yml`.
+- Root SSH keys for the inventory hosts. Paths use `~/.ssh/id_ed25519`; override
+  `ansible_ssh_private_key_file` in `inventory.ini` if your key differs. The
+  hypervisor playbook reads the public key from `~/.ssh/id_ed25519.pub`; override
+  `ssh_pubkey_path` with `-e` when using another key.
+- Built LatticeVE packages in `../LatticeVE/dist/packages`. From `../LatticeVE`:
+
+  ```bash
+  make VERSION=0.1.0 packages-all
+  ```
+
+  This builds the controller, agent, and Firecracker RPMs. The playbooks default
+  to `latticeve_version: "0.1.0"` and `firecracker_version: "1.19.0"`; override
+  them with `-e` if you build different versions. `nfpm` and the normal
+  controller/agent build prerequisites are required (see the main repository).
+  The lab playbooks disable GPG checking for these local RPMs.
+
+- Build the Linux `latticeve-dev-idp` binary into `/tmp/latticeve-dist` (the
+  controller play copies it from there if present):
+
+  ```bash
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -o /tmp/latticeve-dist/latticeve-dev-idp ./tools/dev-idp/main.go
+  ```
+
+  Alternatively preinstall it at `/usr/local/bin/latticeve-dev-idp` on the
+  controller before running the playbook.
+
+- A Firecracker guest kernel. The playbook downloads the stock Firecracker
+  `vmlinux-6.1.155` only as a fallback, but that kernel lacks the BTF and Cilium
+  options needed for Cilium on Firecracker. Build the custom kernel with
+  `LatticeVE-k3s-images/build-kernel.sh` on an x86_64 host:
+
+  ```bash
+  (cd ../LatticeVE-k3s-images && ./build-kernel.sh)
+  ```
+
+  This produces `/tmp/fc-kernel/vmlinux-6.1.155-k8s` on the Ansible controller.
+  The compute playbook automatically copies it when present; alternatively set
+  `LATTICEVE_FIRECRACKER_KERNEL_LOCAL=/path/to/vmlinux-6.1.155-k8s` or pass
+  `-e firecracker_kernel_local=/path/...`. If no local kernel is found, the
+  playbook falls back to the stock kernel and prints a warning.
+
+## Running
+
+From this directory:
+
+```bash
+ansible-playbook 01-hypervisor.yml
+ansible-playbook 02-latticeve.yml
+```
+
+`01-hypervisor.yml` provisions the three VMs and waits for SSH. `02-latticeve.yml`
+installs and configures PostgreSQL, OVN Central, the LatticeVE controller and
+dev IdP, NFS exports, compute host packages, OVS/OVN, storage pools, zone/host
+bootstrap, and agent enrollment. It waits for the controller `/readyz` endpoint
+before making bootstrap API calls.
+
+To remove the VMs and their disks on the hypervisor:
+
+```bash
+ansible-playbook teardown.yml
+```
+
+The teardown refuses to delete a VM's disks if the VM is still running after
+shutdown is requested.
+
+## Notes
+
+- Addresses and paths are intentionally lab defaults in `inventory.ini` and in
+  the playbook `vars` (`ctrl_mgmt_ip`, `ctrl_lan_ip`, VM specs, and
+  `latticeve_rpm_dir`). Adjust them consistently if your lab differs.
+- Host enrollment tokens are only issued automatically for new hosts and for
+  existing hosts whose controller state is still `discovered`. Existing enabled
+  hosts with missing `/etc/latticeve/pki/agent.crt` or `agent.key` need their
+  controller-side host state recovered before the playbook can re-enroll them.
+- The dev IdP and Lab Root CA private keys in `/etc/latticeve/pki` are
+  restricted to `root:root 0600`; the controller service reads only its runtime
+  TLS and agent-CA material through group-readable files.

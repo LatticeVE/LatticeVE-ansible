@@ -1,0 +1,337 @@
+---
+- name: Provision KVM hypervisor and 3-VM LatticeVE testbed
+  hosts: hypervisor
+  gather_facts: true
+  vars:
+    ssh_pubkey_path: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+    ssh_pubkey: "{{ lookup('file', ssh_pubkey_path) }}"
+    base_image_url: "https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2"
+    base_image_path: "/var/lib/libvirt/images/almalinux-10-cloud.qcow2"
+    host_nic: "enp3s0"
+    host_mac: "2c:f0:5d:55:56:4b"
+    host_ip: "192.168.1.88/24"
+    host_gw: "192.168.1.254"
+    vms:
+      - name: "lve-ctrl"
+        vcpus: 4
+        memory_mb: 5120
+        disk_gb: 40
+        extra_disk_gb: 250
+        cpu_mode: "host-model"
+        mgmt_mac: "52:54:00:88:00:10"
+        mgmt_ip: "10.88.0.10/24"
+        mgmt_gw: ""
+        lan_mac: "52:54:00:88:01:10"
+        lan_ip: "192.168.1.190/24"
+        lan_gw: "192.168.1.254"
+      - name: "lve-host-1"
+        vcpus: 6
+        memory_mb: 10240
+        disk_gb: 50
+        extra_disk_gb: 0
+        cpu_mode: "host-passthrough"
+        mgmt_mac: "52:54:00:88:00:11"
+        mgmt_ip: "10.88.0.11/24"
+        mgmt_gw: "10.88.0.1"
+        lan_mac: "52:54:00:88:01:11"
+        lan_ip: ""
+        lan_gw: ""
+      - name: "lve-host-2"
+        vcpus: 6
+        memory_mb: 10240
+        disk_gb: 50
+        extra_disk_gb: 0
+        cpu_mode: "host-passthrough"
+        mgmt_mac: "52:54:00:88:00:12"
+        mgmt_ip: "10.88.0.12/24"
+        mgmt_gw: "10.88.0.1"
+        lan_mac: "52:54:00:88:01:12"
+        lan_ip: ""
+        lan_gw: ""
+
+  tasks:
+    - name: Install KVM, libvirt, and image tools
+      ansible.builtin.dnf:
+        name:
+          - qemu-kvm
+          - libvirt-daemon-kvm
+          - libvirt-daemon-config-network
+          - libvirt-client
+          - virt-install
+          - qemu-img
+          - xorriso
+          - python3-lxml
+        state: present
+
+    - name: Enable and start libvirtd
+      ansible.builtin.systemd:
+        name: libvirtd
+        enabled: true
+        state: started
+
+    - name: Enable IPv4 forwarding on hypervisor
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-latticeve.conf
+        content: "net.ipv4.ip_forward = 1\n"
+        mode: "0644"
+      register: sysctl_cfg
+
+    - name: Apply sysctl settings
+      ansible.builtin.command: sysctl --system
+      when: sysctl_cfg.changed
+
+    - name: Check active NetworkManager connections
+      ansible.builtin.command: nmcli -t -f NAME con show --active
+      register: nm_active
+      changed_when: false
+
+    - name: Configure br0 bridge and migrate enp3s0 atomically
+      when: "'br0' not in nm_active.stdout_lines"
+      block:
+        - name: Create br0 connection if absent
+          ansible.builtin.shell: |
+            set -e
+            nmcli con show br0 >/dev/null 2>&1 || \
+              nmcli con add type bridge ifname br0 con-name br0 \
+                bridge.stp no ethernet.cloned-mac-address {{ host_mac }} \
+                ipv4.method manual ipv4.addresses {{ host_ip }} \
+                ipv4.gateway {{ host_gw }} ipv4.dns "1.1.1.1 8.8.8.8" \
+                connection.autoconnect yes
+            nmcli con show br0-slave-{{ host_nic }} >/dev/null 2>&1 || \
+              nmcli con add type bridge-slave ifname {{ host_nic }} con-name br0-slave-{{ host_nic }} \
+                master br0 connection.autoconnect yes
+            nmcli con modify {{ host_nic }} connection.autoconnect no || true
+
+        - name: Switch active uplink from enp3s0 to br0
+          ansible.builtin.shell: |
+            sleep 1
+            nmcli con down {{ host_nic }} || true
+            nmcli con up br0
+            nmcli con up br0-slave-{{ host_nic }}
+          async: 30
+          poll: 0
+
+        - name: Wait for SSH to return over br0
+          ansible.builtin.wait_for_connection:
+            delay: 3
+            timeout: 60
+
+    - name: Allow libvirt and bridged traffic in firewalld
+      ansible.builtin.shell: |
+        firewall-cmd --zone=trusted --add-interface=br0 --permanent || true
+        firewall-cmd --reload || true
+      changed_when: false
+
+    - name: Check existing libvirt networks
+      ansible.builtin.command: virsh net-list --all --name
+      register: virsh_nets
+      changed_when: false
+
+    - name: Write libvirt network definitions
+      ansible.builtin.copy:
+        dest: "/tmp/net-{{ item.name }}.xml"
+        content: "{{ item.xml }}"
+        mode: "0644"
+      loop:
+        - name: lve-mgmt
+          xml: |
+            <network>
+              <name>lve-mgmt</name>
+              <forward mode='nat'/>
+              <bridge name='virbr-lve' stp='on' delay='0'/>
+              <ip address='10.88.0.1' netmask='255.255.255.0'>
+                <dhcp>
+                  <range start='10.88.0.100' end='10.88.0.200'/>
+                </dhcp>
+              </ip>
+            </network>
+        - name: lve-lan
+          xml: |
+            <network>
+              <name>lve-lan</name>
+              <forward mode='bridge'/>
+              <bridge name='br0'/>
+            </network>
+
+    - name: Define, autostart, and start libvirt networks
+      ansible.builtin.shell: |
+        if ! virsh net-list --all --name | grep -qx '{{ item }}'; then
+          virsh net-define /tmp/net-{{ item }}.xml
+        fi
+        virsh net-autostart {{ item }}
+        virsh net-info {{ item }} | grep -q 'Active:.*yes' || virsh net-start {{ item }}
+      loop:
+        - lve-mgmt
+        - lve-lan
+
+    - name: Download AlmaLinux 10 GenericCloud base image
+      ansible.builtin.get_url:
+        url: "{{ base_image_url }}"
+        dest: "{{ base_image_path }}"
+        mode: "0644"
+        timeout: 300
+
+    - name: Check existing VMs
+      ansible.builtin.command: virsh list --all --name
+      register: existing_vms
+      changed_when: false
+
+    - name: Create cloud-init workspace
+      ansible.builtin.file:
+        path: /var/lib/libvirt/images/cloud-init
+        state: directory
+        mode: "0755"
+
+    - name: Create 120G thin qcow2 backed by AlmaLinux 10 cloud image
+      ansible.builtin.command: >
+        qemu-img create -f qcow2 -F qcow2 -b {{ base_image_path }}
+        /var/lib/libvirt/images/{{ item.name }}.qcow2 {{ item.disk_gb }}G
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create 250G thin qcow2 for lve-ctrl shared NFS storage
+      ansible.builtin.command: >
+        qemu-img create -f qcow2
+        /var/lib/libvirt/images/{{ item.name }}-nfs.qcow2 {{ item.extra_disk_gb }}G
+      when: "item.name not in existing_vms.stdout_lines and item.extra_disk_gb > 0"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Write cloud-init meta-data
+      ansible.builtin.copy:
+        dest: "/var/lib/libvirt/images/cloud-init/{{ item.name }}-meta-data"
+        mode: "0644"
+        content: |
+          instance-id: {{ item.name }}
+          local-hostname: {{ item.name }}
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Write cloud-init user-data
+      ansible.builtin.copy:
+        dest: "/var/lib/libvirt/images/cloud-init/{{ item.name }}-user-data"
+        mode: "0644"
+        content: |
+          #cloud-config
+          hostname: {{ item.name }}
+          manage_etc_hosts: true
+          disable_root: false
+          ssh_pwauth: false
+          users:
+            - name: root
+              ssh_authorized_keys:
+                - "{{ ssh_pubkey }}"
+          growpart:
+            mode: auto
+            devices: ['/']
+          resize_rootfs: true
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Write cloud-init network-config
+      ansible.builtin.copy:
+        dest: "/var/lib/libvirt/images/cloud-init/{{ item.name }}-network-config"
+        mode: "0644"
+        content: |
+          version: 2
+          ethernets:
+            mgmt:
+              match:
+                macaddress: "{{ item.mgmt_mac }}"
+              set-name: eth0
+              addresses:
+                - {{ item.mgmt_ip }}
+          {% if item.mgmt_gw != "" %}
+              routes:
+                - to: 0.0.0.0/0
+                  via: {{ item.mgmt_gw }}
+              nameservers:
+                addresses: [1.1.1.1, 8.8.8.8]
+          {% endif %}
+            lan:
+              match:
+                macaddress: "{{ item.lan_mac }}"
+              set-name: eth1
+          {% if item.lan_ip != "" %}
+              addresses:
+                - {{ item.lan_ip }}
+              routes:
+                - to: 0.0.0.0/0
+                  via: {{ item.lan_gw }}
+              nameservers:
+                addresses: [1.1.1.1, 8.8.8.8]
+          {% else %}
+              dhcp4: false
+              dhcp6: false
+              accept-ra: false
+          {% endif %}
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Build cloud-init seed ISO
+      ansible.builtin.shell: |
+        set -euo pipefail
+        tmpd=$(mktemp -d)
+        tmpiso=""
+        cleanup() { rm -rf "$tmpd"; [ -z "$tmpiso" ] || rm -f "$tmpiso"; }
+        trap cleanup EXIT
+        cp /var/lib/libvirt/images/cloud-init/{{ item.name }}-meta-data "$tmpd/meta-data"
+        cp /var/lib/libvirt/images/cloud-init/{{ item.name }}-user-data "$tmpd/user-data"
+        cp /var/lib/libvirt/images/cloud-init/{{ item.name }}-network-config "$tmpd/network-config"
+        out=/var/lib/libvirt/images/{{ item.name }}-cidata.iso
+        tmpiso=$(mktemp "${out}.tmp.XXXXXX")
+        xorriso -as mkisofs -quiet -output "$tmpiso" \
+          -volid cidata -joliet -rock "$tmpd"
+        mv -f "$tmpiso" "$out"
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Define and boot VM via virt-install
+      ansible.builtin.command: >
+        virt-install
+        --name {{ item.name }}
+        --memory {{ item.memory_mb }}
+        --vcpus {{ item.vcpus }}
+        --cpu {{ item.cpu_mode }}
+        --disk path=/var/lib/libvirt/images/{{ item.name }}.qcow2,format=qcow2,bus=virtio
+        {% if item.extra_disk_gb > 0 %}--disk path=/var/lib/libvirt/images/{{ item.name }}-nfs.qcow2,format=qcow2,bus=virtio{% endif %}
+        --disk path=/var/lib/libvirt/images/{{ item.name }}-cidata.iso,device=cdrom
+        --network network=lve-mgmt,model=virtio,mac={{ item.mgmt_mac }}
+        --network network=lve-lan,model=virtio,mac={{ item.lan_mac }},trustGuestRxFilters=yes
+        --osinfo detect=on,require=off
+        --graphics none
+        --serial pty
+        --noautoconsole
+        --autostart
+        --import
+      when: "item.name not in existing_vms.stdout_lines"
+      loop: "{{ vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+- name: Verify SSH and nested KVM inside provisioned VMs
+  hosts: latticeve
+  gather_facts: false
+  tasks:
+    - name: Wait for VM SSH to become reachable
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 180
+
+    - name: Check /dev/kvm inside compute VMs
+      when: "'compute' in group_names"
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: kvm_dev
+      failed_when: not kvm_dev.stat.exists

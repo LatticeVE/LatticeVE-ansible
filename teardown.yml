@@ -1,0 +1,27 @@
+---
+- name: Tear down 3-VM LatticeVE testbed on hypervisor
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    vm_names:
+      - lve-ctrl
+      - lve-host-1
+      - lve-host-2
+  tasks:
+    - name: Destroy and undefine testbed VMs
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if virsh dominfo {{ item }} >/dev/null 2>&1; then
+          virsh destroy {{ item }} >/dev/null 2>&1 || true
+          for _ in $(seq 1 15); do
+            [ "$(virsh domstate {{ item }} 2>/dev/null || true)" != "running" ] && break
+            sleep 1
+          done
+          if [ "$(virsh domstate {{ item }} 2>/dev/null || true)" = "running" ]; then
+            echo "refusing to delete disks for running VM {{ item }}" >&2
+            exit 1
+          fi
+          virsh undefine {{ item }} --nvram 2>/dev/null || virsh undefine {{ item }} 2>/dev/null || true
+        fi
+        rm -f /var/lib/libvirt/images/{{ item }}.qcow2 /var/lib/libvirt/images/{{ item }}-nfs.qcow2 /var/lib/libvirt/images/{{ item }}-cidata.iso
+      loop: "{{ vm_names }}"
