@@ -16,7 +16,7 @@
     ctrl_lan_ip: "192.168.1.190"
     idp_issuer: "https://127.0.0.1:9443"
     api_audience: "latticeve-api"
-    latticeve_version: "0.1.0"
+    latticeve_version: "0.1.3"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
   tasks:
     - name: Install PostgreSQL, OVN Central, and helper tools
@@ -108,8 +108,8 @@
         state: directory
         mode: "{{ item.mode }}"
       loop:
-        - { path: /etc/latticeve, mode: "0755" }
-        - { path: /etc/latticeve/pki, mode: "0700" }
+        - { path: /etc/latticeve, mode: "0750" }
+        - { path: /etc/latticeve/pki, mode: "0750" }
         - { path: /etc/latticeve/idp, mode: "0700" }
         - { path: /var/lib/latticeve, mode: "0755" }
         - { path: /var/lib/latticeve/templates, mode: "0755" }
@@ -160,6 +160,8 @@
           chmod 0600 /etc/latticeve/pki/lab-ca.key
           chmod 0644 /etc/latticeve/pki/lab-ca.crt
         fi
+      args:
+        creates: /etc/latticeve/pki/lab-ca.crt
 
     - name: Trust Lab Root CA on controller
       ansible.builtin.copy:
@@ -193,6 +195,8 @@
           chmod 0600 /etc/latticeve/pki/server.key
           chmod 0644 /etc/latticeve/pki/server.crt
         fi
+      args:
+        creates: /etc/latticeve/pki/server.crt
 
     - name: Ensure controller TLS certificate bundle includes Lab Root CA
       ansible.builtin.shell: |
@@ -224,6 +228,8 @@
             -out /etc/latticeve/pki/idp.crt -days 825 -sha256 -extfile /etc/latticeve/pki/idp.ext
           chmod 0600 /etc/latticeve/pki/idp.key
         fi
+      args:
+        creates: /etc/latticeve/pki/idp.crt
 
     - name: Ensure /tmp/latticeve-rpms directory exists
       ansible.builtin.file:
@@ -517,12 +523,22 @@
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
-    latticeve_version: "0.1.0"
+    latticeve_version: "0.1.3"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     firecracker_kernel_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
     firecracker_kernel_local: "{{ lookup('env', 'LATTICEVE_FIRECRACKER_KERNEL_LOCAL') or '/tmp/fc-kernel/vmlinux-6.1.155-k8s' }}"
   tasks:
+    - name: Check /dev/kvm availability on compute host
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: kvm_device
+
+    - name: Require /dev/kvm on compute host
+      ansible.builtin.fail:
+        msg: "/dev/kvm is missing on {{ inventory_hostname }}; enable nested virtualization on the hypervisor."
+      when: not kvm_device.stat.exists
+
     - name: Install KVM, libvirt, OVS/OVN host, and ISO tools
       ansible.builtin.dnf:
         name:
@@ -565,7 +581,7 @@
         ovs-vsctl set open . external-ids:ovn-remote="tcp:{{ ctrl_mgmt_ip }}:6642"
         ovs-vsctl set open . external-ids:ovn-encap-type="geneve"
         ovs-vsctl set open . external-ids:ovn-encap-ip="{{ ansible_host }}"
-        ovs-vsctl set open . external-ids:ovn-bridge-mappings="physnet1:br-ex"
+        ovs-vsctl set open . external-ids:ovn-bridge-mappings="physnet1:br-ex,external:br-ex"
       changed_when: false
 
     - name: Open OVN Geneve port 6081/udp from management subnet
@@ -693,12 +709,12 @@
 
     - name: Copy lab-ca.crt and agent-ca.crt
       ansible.builtin.copy:
-        src: "/tmp/latticeve-dist/{{ item }}"
-        dest: "/etc/latticeve/pki/{{ item }}"
-        mode: "0644"
+        src: "/tmp/latticeve-dist/{{ item.name }}"
+        dest: "/etc/latticeve/pki/{{ item.name }}"
+        mode: "{{ item.mode }}"
       loop:
-        - lab-ca.crt
-        - agent-ca.crt
+        - { name: lab-ca.crt, mode: "0644" }
+        - { name: agent-ca.crt, mode: "0600" }
 
     - name: Trust Lab Root CA on compute host
       ansible.builtin.copy:
@@ -715,11 +731,13 @@
 - name: Bootstrap Zone, Storage Pool, and Host Enrollment
   hosts: controller
   gather_facts: false
+  vars:
+    idp_issuer: "https://127.0.0.1:9443"
   tasks:
     - name: Ensure zone-1, local-default pool, and compute hosts exist
       ansible.builtin.shell: |
         set -euo pipefail
-        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 600)
+        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp "{{ idp_issuer }}" latticeve-api admin 600)
         API="https://127.0.0.1:8443"
         CA="/etc/latticeve/pki/lab-ca.crt"
 
@@ -768,7 +786,8 @@
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
-    latticeve_version: "0.1.0"
+    idp_issuer: "https://127.0.0.1:9443"
+    latticeve_version: "0.1.3"
     pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
     enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
   tasks:
@@ -786,7 +805,7 @@
       when: (not agent_cert.stat.exists or not agent_key.stat.exists) and (enroll_token | length == 0)
       ansible.builtin.shell: |
         set -euo pipefail
-        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 600)
+        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp "{{ idp_issuer }}" latticeve-api admin 600)
         API="https://127.0.0.1:8443"
         CA="/etc/latticeve/pki/lab-ca.crt"
         ZONE_ID="{{ hostvars['lve-ctrl']['lve_bootstrap']['zone_id'] }}"

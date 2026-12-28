@@ -41,11 +41,11 @@ deployment playbook.
 - Built LatticeVE packages in `../LatticeVE/dist/packages`. From `../LatticeVE`:
 
   ```bash
-  make VERSION=0.1.0 packages-all
+  make VERSION=0.1.3 packages-all
   ```
 
   This builds the controller, agent, and Firecracker RPMs. The playbooks default
-  to `latticeve_version: "0.1.0"` and `firecracker_version: "1.19.0"`; override
+  to `latticeve_version: "0.1.3"` and `firecracker_version: "1.19.0"`; override
   them with `-e` if you build different versions. `nfpm` and the normal
   controller/agent build prerequisites are required (see the main repository).
   The lab playbooks disable GPG checking for these local RPMs.

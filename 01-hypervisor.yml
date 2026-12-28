@@ -155,11 +155,23 @@
 
     - name: Define, autostart, and start libvirt networks
       ansible.builtin.shell: |
-        if ! virsh net-list --all --name | grep -qx '{{ item }}'; then
+        set -euo pipefail
+        changed=0
+        if ! virsh net-list --all --name | grep -x '{{ item }}' >/dev/null; then
           virsh net-define /tmp/net-{{ item }}.xml
+          changed=1
         fi
-        virsh net-autostart {{ item }}
-        virsh net-info {{ item }} | grep -q 'Active:.*yes' || virsh net-start {{ item }}
+        if ! virsh net-info {{ item }} | grep -E '^Autostart:[[:space:]]+yes' >/dev/null; then
+          virsh net-autostart {{ item }}
+          changed=1
+        fi
+        if ! virsh net-info {{ item }} | grep -E '^Active:[[:space:]]+yes' >/dev/null; then
+          virsh net-start {{ item }}
+          changed=1
+        fi
+        [ "$changed" -eq 0 ] || echo changed
+      register: libvirt_networks
+      changed_when: "'changed' in libvirt_networks.stdout"
       loop:
         - lve-mgmt
         - lve-lan
