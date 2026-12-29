@@ -134,6 +134,10 @@ LATTICEVE_E2E_TOKEN="$TOKEN" \
 - The dev IdP and Lab Root CA private keys in `/etc/latticeve/pki` are
   restricted to `root:root 0600`; the controller service reads only its runtime
   TLS and agent-CA material through group-readable files.
-- Compute hosts configure `ovn-bridge-mappings="physnet1:br-ex,external:br-ex"`
-  so provider networks work with both the Setup Wizard default (`physnet1`) and
-  legacy `external` mappings.
+ - Compute hosts configure `ovn-bridge-mappings="physnet1:br-ex,external:br-ex"`
+   so provider networks work with both the Setup Wizard default (`physnet1`) and
+   legacy `external` mappings.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
