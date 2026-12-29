@@ -16,7 +16,7 @@
     ctrl_lan_ip: "192.168.1.190"
     idp_issuer: "https://127.0.0.1:9443"
     api_audience: "latticeve-api"
-    latticeve_version: "0.1.5"
+    latticeve_version: "0.1.7"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     k3s_image_manifest_url: "{{ lookup('env', 'LATTICEVE_K3S_IMAGE_MANIFEST_URL') or 'https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json' }}"
   tasks:
@@ -525,7 +525,7 @@
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
-    latticeve_version: "0.1.5"
+    latticeve_version: "0.1.7"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     firecracker_kernel_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
@@ -866,7 +866,7 @@
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
     idp_issuer: "https://127.0.0.1:9443"
-    latticeve_version: "0.1.5"
+    latticeve_version: "0.1.7"
     pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
     enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
   tasks:
