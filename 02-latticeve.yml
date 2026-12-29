@@ -588,6 +588,15 @@
         ovs-vsctl set open . external-ids:ovn-bridge-mappings="physnet1:br-ex,external:br-ex"
       changed_when: false
 
+    - name: Remove stale OVN Southbound chassis entries for renamed system-id
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for stale in $(ovn-sbctl --db=tcp:{{ ctrl_mgmt_ip }}:6642 --bare --columns=name find chassis hostname="{{ inventory_hostname }}" | grep -vx "{{ inventory_hostname }}" || true); do
+          ovn-sbctl --db=tcp:{{ ctrl_mgmt_ip }}:6642 chassis-del "$stale"
+        done
+      delegate_to: "{{ groups['controller'][0] }}"
+      changed_when: false
+
     - name: Open OVN Geneve port 6081/udp from management subnet
       ansible.builtin.shell: |
         set -e
