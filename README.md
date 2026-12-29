@@ -63,20 +63,25 @@ deployment playbook.
   Alternatively preinstall it at `/usr/local/bin/latticeve-dev-idp` on the
   controller before running the playbook.
 
-- A Firecracker guest kernel. The playbook downloads the stock Firecracker
-  `vmlinux-6.1.155` only as a fallback, but that kernel lacks the BTF and Cilium
-  options needed for Cilium on Firecracker. Build the custom kernel with
-  `LatticeVE-k3s-images/build-kernel.sh` on an x86_64 host:
+- A Firecracker guest kernel. By default the compute playbook fetches the
+  published K3s image catalog manifest
+  (`k3s_image_manifest_url`, default:
+  `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`),
+  selects the image matching `k3s_version` (default `v1.37.4+k3s1`, override with
+  `LATTICEVE_K3S_VERSION` or `-e k3s_version=...`), and installs the paired
+  Firecracker kernel with SHA-256 verification. No local kernel build is needed.
+  For offline or custom-kernel workflows, set
+  `LATTICEVE_FIRECRACKER_KERNEL_LOCAL=/path/to/vmlinux` (or pass
+  `-e firecracker_kernel_local=/path/...`) to install a local override. If the
+  manifest is unreachable and no local kernel is provided, the playbook falls
+  back to the stock Firecracker `vmlinux-6.1.155` and prints a warning because
+  that kernel lacks the BTF/Cilium options needed for Cilium on Firecracker.
 
-  ```bash
-  (cd ../LatticeVE-k3s-images && ./build-kernel.sh)
-  ```
-
-  This produces `/tmp/fc-kernel/vmlinux-6.1.155-k8s` on the Ansible controller.
-  The compute playbook automatically copies it when present; alternatively set
-  `LATTICEVE_FIRECRACKER_KERNEL_LOCAL=/path/to/vmlinux-6.1.155-k8s` or pass
-  `-e firecracker_kernel_local=/path/...`. If no local kernel is found, the
-  playbook falls back to the stock kernel and prints a warning.
+  The controller reads the same manifest URL from
+  `LATTICEVE_K3S_IMAGE_MANIFEST_URL` and automatically registers official K3s
+  image templates for published versions. Point that variable (or
+  `k3s_image_manifest_url`) at an HTTPS mirror for air-gapped deployments, or
+  set it to `off` to disable catalog sync.
 
 ## Running
 

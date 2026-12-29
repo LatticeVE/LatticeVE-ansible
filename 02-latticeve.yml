@@ -16,8 +16,9 @@
     ctrl_lan_ip: "192.168.1.190"
     idp_issuer: "https://127.0.0.1:9443"
     api_audience: "latticeve-api"
-    latticeve_version: "0.1.4"
+    latticeve_version: "0.1.5"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
+    k3s_image_manifest_url: "{{ lookup('env', 'LATTICEVE_K3S_IMAGE_MANIFEST_URL') or 'https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json' }}"
   tasks:
     - name: Install PostgreSQL, OVN Central, and helper tools
       ansible.builtin.dnf:
@@ -364,6 +365,7 @@
           LATTICEVE_AUTH_PROVIDERS_FILE=/etc/latticeve/auth-providers.json
           LATTICEVE_OVN_NB_DB=tcp:{{ ctrl_mgmt_ip }}:6641
           LATTICEVE_TEMPLATE_STORE_DIR=/var/lib/latticeve/templates
+          LATTICEVE_K3S_IMAGE_MANIFEST_URL={{ k3s_image_manifest_url }}
           LATTICEVE_PUBLIC_URL=https://{{ ctrl_lan_ip }}:8443
           LATTICEVE_HOST_UNREACHABLE_AFTER=30s
           LATTICEVE_HA_FAILOVER_DELAY=90s
@@ -523,11 +525,13 @@
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
-    latticeve_version: "0.1.4"
+    latticeve_version: "0.1.5"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     firecracker_kernel_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
-    firecracker_kernel_local: "{{ lookup('env', 'LATTICEVE_FIRECRACKER_KERNEL_LOCAL') or '/tmp/fc-kernel/vmlinux-6.1.155-k8s' }}"
+    firecracker_kernel_local: "{{ lookup('env', 'LATTICEVE_FIRECRACKER_KERNEL_LOCAL') or '' }}"
+    k3s_image_manifest_url: "{{ lookup('env', 'LATTICEVE_K3S_IMAGE_MANIFEST_URL') or 'https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json' }}"
+    k3s_version: "{{ lookup('env', 'LATTICEVE_K3S_VERSION') or 'v1.37.4+k3s1' }}"
   tasks:
     - name: Check /dev/kvm availability on compute host
       ansible.builtin.stat:
@@ -664,35 +668,99 @@
         - /usr/local/bin/firecracker
         - /usr/local/bin/jailer
 
+    - name: Ensure Firecracker kernel directory exists
+      ansible.builtin.file:
+        path: /var/lib/latticeve/firecracker
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
     - name: Check for locally built custom Firecracker kernel
       ansible.builtin.stat:
         path: "{{ firecracker_kernel_local }}"
       delegate_to: localhost
       register: firecracker_local_kernel
+      when: firecracker_kernel_local | length > 0
 
-    - name: Install custom Firecracker kernel on compute host
+    - name: Record whether a local Firecracker kernel override is present
+      ansible.builtin.set_fact:
+        firecracker_has_local_kernel: "{{ (firecracker_kernel_local | length > 0) and (firecracker_local_kernel.stat is defined) and (firecracker_local_kernel.stat.exists | default(false)) }}"
+
+    - name: Fetch published K3s image manifest
+      ansible.builtin.uri:
+        url: "{{ k3s_image_manifest_url }}"
+        return_content: true
+        status_code: 200
+        timeout: 20
+        headers:
+          Accept: application/json
+      register: k3s_image_manifest
+      failed_when: false
+      changed_when: false
+      delegate_to: localhost
+      become: false
+      when:
+        - k3s_image_manifest_url | length > 0
+        - (k3s_image_manifest_url | lower) not in ['off', 'disabled']
+
+    - name: Initialize published K3s image fact
+      ansible.builtin.set_fact:
+        published_k3s_image: {}
+
+    - name: Resolve published K3s image and kernel from manifest
+      ansible.builtin.set_fact:
+        published_k3s_image: "{{ ((k3s_image_manifest.content | default('{}')) | from_json).images | default([]) | selectattr('k3s_version', 'equalto', k3s_version) | list | first | default({}) }}"
+      when:
+        - (k3s_image_manifest.status | default(0)) == 200
+        - (k3s_image_manifest.content | default('')) | length > 0
+
+    - name: Install custom Firecracker kernel override on compute host
       ansible.builtin.copy:
         src: "{{ firecracker_kernel_local }}"
         dest: /var/lib/latticeve/firecracker/vmlinux
         owner: root
         group: root
         mode: "0644"
-      when: firecracker_local_kernel.stat.exists | default(false)
+      when: firecracker_has_local_kernel | bool
+
+    - name: Install published LatticeVE Firecracker kernel
+      ansible.builtin.shell: |
+        set -euo pipefail
+        dest=/var/lib/latticeve/firecracker/vmlinux
+        sha="{{ published_k3s_image.kernel.sha256 }}"
+        if [ -s "$dest" ] && [ "$(sha256sum "$dest" | awk '{print $1}')" = "$sha" ]; then
+          exit 0
+        fi
+        tmp=$(mktemp /var/lib/latticeve/firecracker/.vmlinux.XXXXXX)
+        cleanup() { rm -f "$tmp"; }
+        trap cleanup EXIT
+        curl -fL --connect-timeout 10 --retry 3 -o "$tmp" "{{ published_k3s_image.kernel.url }}"
+        echo "$sha  $tmp" | sha256sum -c -
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dest"
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when:
+        - not (firecracker_has_local_kernel | bool)
+        - ((published_k3s_image.kernel | default({})).url | default('')) | length > 0
+        - ((published_k3s_image.kernel | default({})).sha256 | default('')) | length == 64
 
     - name: Warn when using stock Firecracker kernel
       ansible.builtin.debug:
         msg: >-
-          Using stock Firecracker kernel {{ firecracker_kernel_url }}; it lacks the
-          BTF/Cilium options from LatticeVE-k3s-images/build-kernel.sh. Build the
-          custom kernel and keep vmlinux-6.1.155-k8s at {{ firecracker_kernel_local }}
-          (or set LATTICEVE_FIRECRACKER_KERNEL_LOCAL) before running Cilium clusters
-          on Firecracker.
-      when: not (firecracker_local_kernel.stat.exists | default(false))
+          No published LatticeVE kernel was available for K3s {{ k3s_version }} from
+          {{ k3s_image_manifest_url }}; falling back to stock Firecracker kernel
+          {{ firecracker_kernel_url }}, which lacks the BTF/Cilium options from
+          LatticeVE-k3s-images/build-kernel.sh.
+      when:
+        - not (firecracker_has_local_kernel | bool)
+        - ((published_k3s_image.kernel | default({})).url | default('')) | length == 0
 
     - name: Download stock Firecracker 6.1 guest kernel atomically
       ansible.builtin.shell: |
         set -euo pipefail
-        mkdir -p /var/lib/latticeve/firecracker
         dest=/var/lib/latticeve/firecracker/vmlinux
         if [ -s "$dest" ]; then
           exit 0
@@ -705,7 +773,9 @@
         chmod 0644 "$tmp"
         mv -f "$tmp" "$dest"
       changed_when: false
-      when: not (firecracker_local_kernel.stat.exists | default(false))
+      when:
+        - not (firecracker_has_local_kernel | bool)
+        - ((published_k3s_image.kernel | default({})).url | default('')) | length == 0
 
     - name: Copy lab-ca.crt and agent-ca.crt
       ansible.builtin.copy:
@@ -787,7 +857,7 @@
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
     idp_issuer: "https://127.0.0.1:9443"
-    latticeve_version: "0.1.4"
+    latticeve_version: "0.1.5"
     pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
     enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
   tasks:
