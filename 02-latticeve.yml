@@ -16,7 +16,7 @@
     ctrl_lan_ip: "192.168.1.190"
     idp_issuer: "https://127.0.0.1:9443"
     api_audience: "latticeve-api"
-    latticeve_version: "0.1.7"
+    latticeve_version: "0.2.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
     latticeve_release_repo: "{{ lookup('env', 'LATTICEVE_RELEASE_REPO') or 'LatticeVE/LatticeVE' }}"
@@ -551,7 +551,7 @@
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
-    latticeve_version: "0.1.7"
+    latticeve_version: "0.2.0"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
@@ -924,7 +924,7 @@
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
     idp_issuer: "https://127.0.0.1:9443"
-    latticeve_version: "0.1.7"
+    latticeve_version: "0.2.0"
     pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
     enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
   tasks:
