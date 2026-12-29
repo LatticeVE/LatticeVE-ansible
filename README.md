@@ -40,7 +40,12 @@ deployment playbook.
   `ansible_ssh_private_key_file` in `inventory.ini` if your key differs. The
   hypervisor playbook reads the public key from `~/.ssh/id_ed25519.pub`; override
   `ssh_pubkey_path` with `-e` when using another key.
-- Built LatticeVE packages in `../LatticeVE/dist/packages`. From `../LatticeVE`:
+- Built LatticeVE packages in `../LatticeVE/dist/packages` **or** a published
+  GitHub Release (`LATTICEVE_PACKAGE_SOURCE=auto|local|release`, default `auto`,
+  from `LATTICEVE_RELEASE_REPO=LatticeVE/LatticeVE`). When `auto` is set and
+  local RPMs are absent in `../LatticeVE/dist/packages`, `02-latticeve.yml`
+  downloads the RPMs for `latticeve_version` from GitHub Releases and verifies
+  them against `SHA256SUMS`. To build locally from `../LatticeVE`:
 
   ```bash
   make VERSION=0.1.4 packages-all

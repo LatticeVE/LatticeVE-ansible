@@ -18,6 +18,9 @@
     api_audience: "latticeve-api"
     latticeve_version: "0.1.7"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
+    latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
+    latticeve_release_repo: "{{ lookup('env', 'LATTICEVE_RELEASE_REPO') or 'LatticeVE/LatticeVE' }}"
+    latticeve_release_base_url: "https://github.com/{{ latticeve_release_repo }}/releases/download/v{{ latticeve_version }}"
     k3s_image_manifest_url: "{{ lookup('env', 'LATTICEVE_K3S_IMAGE_MANIFEST_URL') or 'https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json' }}"
   tasks:
     - name: Install PostgreSQL, OVN Central, and helper tools
@@ -238,11 +241,34 @@
         state: directory
         mode: "0755"
 
-    - name: Copy latticeve controller RPM to controller
+    - name: Check for local latticeve controller RPM
+      ansible.builtin.stat:
+        path: "{{ latticeve_rpm_dir }}/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+      delegate_to: localhost
+      become: false
+      register: local_controller_rpm
+
+    - name: Copy latticeve controller RPM from local build
       ansible.builtin.copy:
         src: "{{ latticeve_rpm_dir }}/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
         dest: "/tmp/latticeve-rpms/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
         mode: "0644"
+      when: latticeve_package_source == 'local' or (latticeve_package_source == 'auto' and local_controller_rpm.stat.exists)
+
+    - name: Fetch release SHA256SUMS for controller RPM
+      ansible.builtin.uri:
+        url: "{{ latticeve_release_base_url }}/SHA256SUMS"
+        return_content: true
+      register: controller_release_sha256sums
+      when: latticeve_package_source == 'release' or (latticeve_package_source == 'auto' and not local_controller_rpm.stat.exists)
+
+    - name: Download latticeve controller RPM from GitHub Release
+      ansible.builtin.get_url:
+        url: "{{ latticeve_release_base_url }}/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+        dest: "/tmp/latticeve-rpms/latticeve-{{ latticeve_version }}-1.x86_64.rpm"
+        checksum: "sha256:{{ (controller_release_sha256sums.content.splitlines() | select('search', 'latticeve-' ~ latticeve_version ~ '-1\\.x86_64\\.rpm$') | list | first).split()[0] }}"
+        mode: "0644"
+      when: latticeve_package_source == 'release' or (latticeve_package_source == 'auto' and not local_controller_rpm.stat.exists)
 
     - name: Install latticeve controller RPM
       ansible.builtin.dnf:
@@ -528,6 +554,9 @@
     latticeve_version: "0.1.7"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
+    latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
+    latticeve_release_repo: "{{ lookup('env', 'LATTICEVE_RELEASE_REPO') or 'LatticeVE/LatticeVE' }}"
+    latticeve_release_base_url: "https://github.com/{{ latticeve_release_repo }}/releases/download/v{{ latticeve_version }}"
     firecracker_kernel_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
     firecracker_kernel_local: "{{ lookup('env', 'LATTICEVE_FIRECRACKER_KERNEL_LOCAL') or '' }}"
     k3s_image_manifest_url: "{{ lookup('env', 'LATTICEVE_K3S_IMAGE_MANIFEST_URL') or 'https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json' }}"
@@ -644,7 +673,17 @@
         state: directory
         mode: "0755"
 
-    - name: Copy latticeve-agent and latticeve-firecracker RPMs
+    - name: Check for local latticeve-agent and latticeve-firecracker RPMs
+      ansible.builtin.stat:
+        path: "{{ latticeve_rpm_dir }}/{{ item }}"
+      delegate_to: localhost
+      become: false
+      loop:
+        - "latticeve-agent-{{ latticeve_version }}-1.x86_64.rpm"
+        - "latticeve-firecracker-{{ firecracker_version }}-1.x86_64.rpm"
+      register: local_compute_rpms
+
+    - name: Copy latticeve-agent and latticeve-firecracker RPMs from local build
       ansible.builtin.copy:
         src: "{{ latticeve_rpm_dir }}/{{ item }}"
         dest: "/tmp/latticeve-rpms/{{ item }}"
@@ -652,6 +691,25 @@
       loop:
         - "latticeve-agent-{{ latticeve_version }}-1.x86_64.rpm"
         - "latticeve-firecracker-{{ firecracker_version }}-1.x86_64.rpm"
+      when: latticeve_package_source == 'local' or (latticeve_package_source == 'auto' and (local_compute_rpms.results | map(attribute='stat.exists') | min))
+
+    - name: Fetch release SHA256SUMS for compute RPMs
+      ansible.builtin.uri:
+        url: "{{ latticeve_release_base_url }}/SHA256SUMS"
+        return_content: true
+      register: compute_release_sha256sums
+      when: latticeve_package_source == 'release' or (latticeve_package_source == 'auto' and not (local_compute_rpms.results | map(attribute='stat.exists') | min))
+
+    - name: Download latticeve-agent and latticeve-firecracker RPMs from GitHub Release
+      ansible.builtin.get_url:
+        url: "{{ latticeve_release_base_url }}/{{ item }}"
+        dest: "/tmp/latticeve-rpms/{{ item }}"
+        checksum: "sha256:{{ (compute_release_sha256sums.content.splitlines() | select('search', item | regex_escape ~ '$') | list | first).split()[0] }}"
+        mode: "0644"
+      loop:
+        - "latticeve-agent-{{ latticeve_version }}-1.x86_64.rpm"
+        - "latticeve-firecracker-{{ firecracker_version }}-1.x86_64.rpm"
+      when: latticeve_package_source == 'release' or (latticeve_package_source == 'auto' and not (local_compute_rpms.results | map(attribute='stat.exists') | min))
 
     - name: Install latticeve-agent and latticeve-firecracker RPMs
       ansible.builtin.dnf:
