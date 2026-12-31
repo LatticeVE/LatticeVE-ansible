@@ -8,15 +8,13 @@
         name: centos-release-nfv-openvswitch
         state: present
 
-- name: Configure LatticeVE controller, PostgreSQL, OVN Central, and dev-idp
+- name: Configure LatticeVE controller, PostgreSQL, and OVN Central
   hosts: controller
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_lan_ip: "192.168.1.190"
-    idp_issuer: "https://127.0.0.1:9443"
-    api_audience: "latticeve-api"
-    latticeve_version: "0.2.0"
+    latticeve_version: "0.2.3"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
     latticeve_release_repo: "{{ lookup('env', 'LATTICEVE_RELEASE_REPO') or 'LatticeVE/LatticeVE' }}"
@@ -214,27 +212,6 @@
       changed_when: "'changed' in controller_cert_chain.stdout"
       notify: Restart latticeve
 
-    - name: Generate dev-idp TLS certificate
-      ansible.builtin.shell: |
-        if [ ! -f /etc/latticeve/pki/idp.crt ]; then
-          cat > /etc/latticeve/pki/idp.ext <<'EOF'
-        basicConstraints=CA:FALSE
-        keyUsage=digitalSignature,keyEncipherment
-        extendedKeyUsage=serverAuth
-        subjectAltName=IP:127.0.0.1,DNS:localhost
-        EOF
-          openssl req -newkey rsa:2048 -nodes \
-            -keyout /etc/latticeve/pki/idp.key \
-            -out /etc/latticeve/pki/idp.csr \
-            -subj "/CN=localhost"
-          openssl x509 -req -in /etc/latticeve/pki/idp.csr \
-            -CA /etc/latticeve/pki/lab-ca.crt -CAkey /etc/latticeve/pki/lab-ca.key -CAcreateserial \
-            -out /etc/latticeve/pki/idp.crt -days 825 -sha256 -extfile /etc/latticeve/pki/idp.ext
-          chmod 0600 /etc/latticeve/pki/idp.key
-        fi
-      args:
-        creates: /etc/latticeve/pki/idp.crt
-
     - name: Ensure /tmp/latticeve-rpms directory exists
       ansible.builtin.file:
         path: /tmp/latticeve-rpms
@@ -286,59 +263,26 @@
         - { path: /usr/local/bin/latticeve }
       notify: Restart latticeve
 
-    - name: Check if local latticeve-dev-idp binary exists
-      ansible.builtin.stat:
-        path: /tmp/latticeve-dist/latticeve-dev-idp
-      delegate_to: localhost
-      register: dev_idp_local
-
-    - name: Copy latticeve-dev-idp binary when present locally
-      ansible.builtin.copy:
-        src: /tmp/latticeve-dist/latticeve-dev-idp
-        dest: /usr/local/bin/latticeve-dev-idp
-        mode: "0755"
-      when: dev_idp_local.stat.exists
-      notify: Restart latticeve-dev-idp
-
-    - name: Check if /usr/local/bin/latticeve-dev-idp exists on controller
-      ansible.builtin.stat:
-        path: /usr/local/bin/latticeve-dev-idp
-      register: dev_idp_remote
-
-    - name: Restore SELinux context on /usr/local/bin/latticeve-dev-idp
-      ansible.builtin.command: restorecon -v /usr/local/bin/latticeve-dev-idp
-      when: dev_idp_remote.stat.exists
-      changed_when: false
-
-    - name: Initialize dev-idp keypair
-      ansible.builtin.command: /usr/local/bin/latticeve-dev-idp init /etc/latticeve/idp
-      args:
-        creates: /etc/latticeve/idp/idp.key.json
-
-    - name: Install latticeve-dev-idp systemd unit
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/latticeve-dev-idp.service
-        mode: "0644"
-        content: |
-          [Unit]
-          Description=LatticeVE Dev JWKS IdP
-          After=network-online.target
-
-          [Service]
-          ExecStart=/usr/local/bin/latticeve-dev-idp serve /etc/latticeve/idp 127.0.0.1:9443 /etc/latticeve/pki/idp.crt /etc/latticeve/pki/idp.key
-          Restart=always
-          RestartSec=2
-
-          [Install]
-          WantedBy=multi-user.target
-      notify: Restart latticeve-dev-idp
-
-    - name: Enable and start latticeve-dev-idp
+    - name: Stop and disable legacy latticeve-dev-idp service if present
       ansible.builtin.systemd:
         name: latticeve-dev-idp
-        daemon_reload: true
-        enabled: true
-        state: started
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove legacy latticeve-dev-idp artifacts if present
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/latticeve-dev-idp.service
+        - /usr/local/bin/latticeve-dev-idp
+        - /etc/latticeve/idp
+        - /etc/latticeve/auth-providers.json
+        - /etc/latticeve/pki/idp.crt
+        - /etc/latticeve/pki/idp.key
+        - /etc/latticeve/pki/idp.csr
+        - /etc/latticeve/pki/idp.ext
 
     - name: Initialize LatticeVE host-agent CA if absent
       ansible.builtin.command: /usr/bin/latticeve agent-ca init /etc/latticeve/pki/agent-ca
@@ -356,24 +300,6 @@
       changed_when: false
       no_log: true
 
-    - name: Write auth-providers.json
-      ansible.builtin.copy:
-        dest: /etc/latticeve/auth-providers.json
-        owner: root
-        group: latticeve
-        mode: "0640"
-        content: |
-          [
-            {
-              "name": "dev-idp",
-              "type": "jwt",
-              "issuer": "{{ idp_issuer }}",
-              "audience": "{{ api_audience }}",
-              "jwks_url": "{{ idp_issuer }}/jwks.json"
-            }
-          ]
-      notify: Restart latticeve
-
     - name: Write controller environment file
       ansible.builtin.copy:
         dest: /etc/latticeve/controller.env
@@ -388,7 +314,6 @@
           LATTICEVE_TLS_KEY_FILE=/etc/latticeve/pki/server.key
           LATTICEVE_AGENT_CA_CERT_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.crt
           LATTICEVE_AGENT_CA_KEY_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.key
-          LATTICEVE_AUTH_PROVIDERS_FILE=/etc/latticeve/auth-providers.json
           LATTICEVE_OVN_NB_DB=tcp:{{ ctrl_mgmt_ip }}:6641
           LATTICEVE_TEMPLATE_STORE_DIR=/var/lib/latticeve/templates
           LATTICEVE_K3S_IMAGE_MANIFEST_URL={{ k3s_image_manifest_url }}
@@ -459,23 +384,22 @@
         /usr/bin/latticeve migrate
       changed_when: false
 
-    - name: Bootstrap initial system_admin principal in PostgreSQL
+    - name: Bootstrap initial local system_admin account via latticeve create-admin
       ansible.builtin.shell: |
+        set -euo pipefail
         set -a
         source /etc/latticeve/controller.env
         set +a
-        psql -v ON_ERROR_STOP=1 "$LATTICEVE_DATABASE_URL" <<'SQL'
-        WITH p AS (
-          INSERT INTO latticeve.principals (id, issuer, subject, principal_type)
-          VALUES (gen_random_uuid(), '{{ idp_issuer }}', 'admin', 'user')
-          ON CONFLICT (issuer, subject) DO UPDATE SET principal_type = EXCLUDED.principal_type
-          RETURNING id
-        )
-        INSERT INTO latticeve.system_role_bindings (principal_id, role)
-        SELECT id, 'system_admin' FROM p
-        ON CONFLICT (principal_id, role) DO NOTHING;
-        SQL
+        if [ ! -f /etc/latticeve/admin.pass ]; then
+          openssl rand -base64 24 | tr -d '\n' > /etc/latticeve/admin.pass
+          chmod 0600 /etc/latticeve/admin.pass
+        fi
+        EXISTS=$(psql -Atc "SELECT EXISTS (SELECT 1 FROM latticeve.local_users WHERE lower(username) = 'admin')" "$LATTICEVE_DATABASE_URL")
+        if [ "$EXISTS" != "t" ]; then
+          /usr/bin/latticeve create-admin --username admin --password-file /etc/latticeve/admin.pass --allow-existing
+        fi
       changed_when: false
+      no_log: true
 
     - name: Configure firewalld on controller
       ansible.builtin.shell: |
@@ -537,12 +461,6 @@
         daemon_reload: true
         state: restarted
 
-    - name: Restart latticeve-dev-idp
-      ansible.builtin.systemd:
-        name: latticeve-dev-idp
-        daemon_reload: true
-        state: restarted
-
     - name: Reload nfs exports
       ansible.builtin.command: exportfs -ra
 
@@ -551,7 +469,7 @@
   gather_facts: true
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
-    latticeve_version: "0.2.0"
+    latticeve_version: "0.2.3"
     firecracker_version: "1.19.0"
     latticeve_rpm_dir: "{{ playbook_dir }}/../LatticeVE/dist/packages"
     latticeve_package_source: "{{ lookup('env', 'LATTICEVE_PACKAGE_SOURCE') or 'auto' }}"
@@ -868,36 +786,40 @@
 - name: Bootstrap Zone, Storage Pool, and Host Enrollment
   hosts: controller
   gather_facts: false
-  vars:
-    idp_issuer: "https://127.0.0.1:9443"
   tasks:
     - name: Ensure zone-1, local-default pool, and compute hosts exist
       ansible.builtin.shell: |
         set -euo pipefail
-        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp "{{ idp_issuer }}" latticeve-api admin 600)
         API="https://127.0.0.1:8443"
         CA="/etc/latticeve/pki/lab-ca.crt"
+        ADMIN_PASS=$(cat /etc/latticeve/admin.pass)
+        COOKIE_JAR=$(mktemp)
+        trap 'rm -f "$COOKIE_JAR"' EXIT
+        curl -sf --cacert "$CA" -c "$COOKIE_JAR" -X POST "$API/auth/password-login" \
+          -H "Content-Type: application/json" \
+          -d "$(jq -n --arg pw "$ADMIN_PASS" '{username:"admin",password:$pw}')" >/dev/null
+        CSRF=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/auth/me" | jq -er '.csrf_token')
 
-        ZONE_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones" | jq -r '.zones[] | select(.name=="zone-1") | .id' | head -n1)
+        ZONE_ID=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/api/v1/zones" | jq -r '.zones[] | select(.name=="zone-1") | .id' | head -n1)
         if [ -z "$ZONE_ID" ]; then
-          ZONE_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+          ZONE_ID=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
             -d '{"name":"zone-1","description":"Lab Zone"}' "$API/api/v1/zones" | jq -r '.zone.id')
         fi
 
-        POOL_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/storage-pools" | jq -r '.storage_pools[] | select(.name=="shared-nfs") | .id' | head -n1)
+        POOL_ID=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/api/v1/zones/$ZONE_ID/storage-pools" | jq -r '.storage_pools[] | select(.name=="shared-nfs") | .id' | head -n1)
         if [ -z "$POOL_ID" ]; then
-          POOL_ID=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+          POOL_ID=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
             -d '{"name":"shared-nfs","backend":"nfs","shared":true,"capacity_bytes":268435456000}' "$API/api/v1/zones/$ZONE_ID/storage-pools" | jq -r '.storage_pool.id')
         fi
 
-        HOSTS_JSON=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/hosts")
+        HOSTS_JSON=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/api/v1/zones/$ZONE_ID/hosts")
         TOKENS_JSON="{}"
         for H in lve-host-1:10.88.0.11 lve-host-2:10.88.0.12; do
           NAME="${H%%:*}"
           IP="${H##*:}"
           HOST_ID=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "$NAME" '[.hosts[] | select(.name == $name) | .id] | first // ""')
           if [ -z "$HOST_ID" ]; then
-            JOIN=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            JOIN=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
               -d "{\"name\":\"$NAME\",\"management_address\":\"$IP\"}" \
               "$API/api/v1/zones/$ZONE_ID/hosts/join" | jq -er '.enrollment_token')
           else
@@ -905,6 +827,8 @@
           fi
           TOKENS_JSON=$(printf '%s' "$TOKENS_JSON" | jq --arg k "$NAME" --arg v "$JOIN" '. + {($k): $v}')
         done
+
+        curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -X POST "$API/auth/logout" >/dev/null || true
 
         jq -n --arg zone_id "$ZONE_ID" --arg pool_id "$POOL_ID" --argjson tokens "$TOKENS_JSON" \
           '{zone_id: $zone_id, pool_id: $pool_id, tokens: $tokens}'
@@ -923,8 +847,7 @@
   vars:
     ctrl_mgmt_ip: "10.88.0.10"
     ctrl_url: "https://{{ ctrl_mgmt_ip }}:8443"
-    idp_issuer: "https://127.0.0.1:9443"
-    latticeve_version: "0.2.0"
+    latticeve_version: "0.2.3"
     pool_id: "{{ hostvars['lve-ctrl']['lve_bootstrap']['pool_id'] }}"
     enroll_token: "{{ hostvars['lve-ctrl']['lve_bootstrap']['tokens'][inventory_hostname] }}"
   tasks:
@@ -942,11 +865,17 @@
       when: (not agent_cert.stat.exists or not agent_key.stat.exists) and (enroll_token | length == 0)
       ansible.builtin.shell: |
         set -euo pipefail
-        TOKEN=$(/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp "{{ idp_issuer }}" latticeve-api admin 600)
         API="https://127.0.0.1:8443"
         CA="/etc/latticeve/pki/lab-ca.crt"
+        ADMIN_PASS=$(cat /etc/latticeve/admin.pass)
+        COOKIE_JAR=$(mktemp)
+        trap 'rm -f "$COOKIE_JAR"' EXIT
+        curl -sf --cacert "$CA" -c "$COOKIE_JAR" -X POST "$API/auth/password-login" \
+          -H "Content-Type: application/json" \
+          -d "$(jq -n --arg pw "$ADMIN_PASS" '{username:"admin",password:$pw}')" >/dev/null
+        CSRF=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/auth/me" | jq -er '.csrf_token')
         ZONE_ID="{{ hostvars['lve-ctrl']['lve_bootstrap']['zone_id'] }}"
-        HOSTS_JSON=$(curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$API/api/v1/zones/$ZONE_ID/hosts")
+        HOSTS_JSON=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" "$API/api/v1/zones/$ZONE_ID/hosts")
         HOST_ID=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "{{ inventory_hostname }}" '[.hosts[] | select(.name == $name) | .id] | first // ""')
         HOST_STATE=$(printf '%s' "$HOSTS_JSON" | jq -r --arg name "{{ inventory_hostname }}" '[.hosts[] | select(.name == $name) | .state] | first // ""')
         if [ -z "$HOST_ID" ]; then
@@ -957,8 +886,10 @@
           echo "host {{ inventory_hostname }} is in state $HOST_STATE; reset it to discovered before re-enrollment" >&2
           exit 1
         fi
-        curl -sf --cacert "$CA" -H "Authorization: Bearer $TOKEN" -X POST \
-          "$API/api/v1/zones/$ZONE_ID/hosts/$HOST_ID/enrollment" | jq -er '.token'
+        TOKEN=$(curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -X POST \
+          "$API/api/v1/zones/$ZONE_ID/hosts/$HOST_ID/enrollment" | jq -er '.token')
+        curl -sf --cacert "$CA" -b "$COOKIE_JAR" -H "X-CSRF-Token: $CSRF" -X POST "$API/auth/logout" >/dev/null || true
+        printf '%s\n' "$TOKEN"
       delegate_to: lve-ctrl
       register: reissued_enroll_token
       changed_when: false
