@@ -13,8 +13,8 @@
     host_gw: "192.168.1.254"
     vms:
       - name: "lve-ctrl"
-        vcpus: 4
-        memory_mb: 5120
+        vcpus: 2
+        memory_mb: 2048
         disk_gb: 40
         extra_disk_gb: 250
         cpu_mode: "host-model"
@@ -25,8 +25,8 @@
         lan_ip: "192.168.1.190/24"
         lan_gw: "192.168.1.254"
       - name: "lve-host-1"
-        vcpus: 6
-        memory_mb: 10240
+        vcpus: 7
+        memory_mb: 12288
         disk_gb: 50
         extra_disk_gb: 0
         cpu_mode: "host-passthrough"
@@ -37,8 +37,8 @@
         lan_ip: ""
         lan_gw: ""
       - name: "lve-host-2"
-        vcpus: 6
-        memory_mb: 10240
+        vcpus: 7
+        memory_mb: 12288
         disk_gb: 50
         extra_disk_gb: 0
         cpu_mode: "host-passthrough"

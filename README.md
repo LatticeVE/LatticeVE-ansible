@@ -20,14 +20,15 @@ deployment playbook.
   `6642/tcp`) and plaintext Geneve (`6081/udp`). Firewalld rules restrict these
   ports to `10.88.0.0/24`, and PostgreSQL listens on the management IP with
   `scram-sha-256`. Do not expose this network to untrusted hosts.
-- The controller and dev IdP use a self-signed lab root CA generated under
+- The controller uses a self-signed lab root CA generated under
   `/etc/latticeve/pki`. The controller certificate file contains the leaf plus
   the lab CA so Firecracker k3s callback verification can trust it via MMDS.
   Local RPMs are installed with GPG checking disabled; they are lab builds, not
   signed release artifacts.
-- `tools/dev-idp` is a local JWKS test IdP for the lab. Its signing key and
-  TLS key are kept root-only; it is not intended as a production identity
-  provider.
+- Authentication uses LatticeVE's native local administrator account
+  (`latticeve create-admin --username admin`, password stored root-only at
+  `/etc/latticeve/admin.pass` mode `0600`). You can add OIDC/SSO providers
+  later from **Cluster → OIDC Providers** in the console.
 - NFSv4 (`2049/tcp`) is opened from the management subnet on the controller.
 - `ansible.cfg` sets `host_key_checking = False` and `inventory.ini.example`
   uses `StrictHostKeyChecking=no` for ephemeral lab VMs.
@@ -40,43 +41,42 @@ deployment playbook.
   `ansible_ssh_private_key_file` in `inventory.ini` if your key differs. The
   hypervisor playbook reads the public key from `~/.ssh/id_ed25519.pub`; override
   `ssh_pubkey_path` with `-e` when using another key.
-- Built LatticeVE packages in `../LatticeVE/dist/packages`. From `../LatticeVE`:
+- Built LatticeVE packages in `../LatticeVE/dist/packages` **or** a published
+  GitHub Release (`LATTICEVE_PACKAGE_SOURCE=auto|local|release`, default `auto`,
+  from `LATTICEVE_RELEASE_REPO=LatticeVE/LatticeVE`). When `auto` is set and
+  local RPMs are absent in `../LatticeVE/dist/packages`, `02-latticeve.yml`
+  downloads the RPMs for `latticeve_version` from GitHub Releases and verifies
+  them against `SHA256SUMS`. To build locally from `../LatticeVE`:
 
   ```bash
   make VERSION=0.1.4 packages-all
   ```
 
   This builds the controller, agent, and Firecracker RPMs. The playbooks default
-  to `latticeve_version: "0.1.4"` and `firecracker_version: "1.19.0"`; override
+  to `latticeve_version: "0.2.3"` and `firecracker_version: "1.19.0"`; override
   them with `-e` if you build different versions. `nfpm` and the normal
   controller/agent build prerequisites are required (see the main repository).
   The lab playbooks disable GPG checking for these local RPMs.
 
-- Build the Linux `latticeve-dev-idp` binary into `/tmp/latticeve-dist` (the
-  controller play copies it from there if present):
+- A Firecracker guest kernel. By default the compute playbook fetches the
+  published K3s image catalog manifest
+  (`k3s_image_manifest_url`, default:
+  `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`),
+  selects the image matching `k3s_version` (default `v1.37.4+k3s1`, override with
+  `LATTICEVE_K3S_VERSION` or `-e k3s_version=...`), and installs the paired
+  Firecracker kernel with SHA-256 verification. No local kernel build is needed.
+  For offline or custom-kernel workflows, set
+  `LATTICEVE_FIRECRACKER_KERNEL_LOCAL=/path/to/vmlinux` (or pass
+  `-e firecracker_kernel_local=/path/...`) to install a local override. If the
+  manifest is unreachable and no local kernel is provided, the playbook falls
+  back to the stock Firecracker `vmlinux-6.1.155` and prints a warning because
+  that kernel lacks the BTF/Cilium options needed for Cilium on Firecracker.
 
-  ```bash
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-    -o /tmp/latticeve-dist/latticeve-dev-idp ./tools/dev-idp/main.go
-  ```
-
-  Alternatively preinstall it at `/usr/local/bin/latticeve-dev-idp` on the
-  controller before running the playbook.
-
-- A Firecracker guest kernel. The playbook downloads the stock Firecracker
-  `vmlinux-6.1.155` only as a fallback, but that kernel lacks the BTF and Cilium
-  options needed for Cilium on Firecracker. Build the custom kernel with
-  `LatticeVE-k3s-images/build-kernel.sh` on an x86_64 host:
-
-  ```bash
-  (cd ../LatticeVE-k3s-images && ./build-kernel.sh)
-  ```
-
-  This produces `/tmp/fc-kernel/vmlinux-6.1.155-k8s` on the Ansible controller.
-  The compute playbook automatically copies it when present; alternatively set
-  `LATTICEVE_FIRECRACKER_KERNEL_LOCAL=/path/to/vmlinux-6.1.155-k8s` or pass
-  `-e firecracker_kernel_local=/path/...`. If no local kernel is found, the
-  playbook falls back to the stock kernel and prints a warning.
+  The controller reads the same manifest URL from
+  `LATTICEVE_K3S_IMAGE_MANIFEST_URL` and automatically registers official K3s
+  image templates for published versions. Point that variable (or
+  `k3s_image_manifest_url`) at an HTTPS mirror for air-gapped deployments, or
+  set it to `off` to disable catalog sync.
 
 ## Running
 
@@ -90,10 +90,10 @@ ansible-playbook 02-latticeve.yml
 ```
 
 `01-hypervisor.yml` provisions the three VMs and waits for SSH. `02-latticeve.yml`
-installs and configures PostgreSQL, OVN Central, the LatticeVE controller and
-dev IdP, NFS exports, compute host packages, OVS/OVN, storage pools, zone/host
-bootstrap, and agent enrollment. It waits for the controller `/readyz` endpoint
-before making bootstrap API calls.
+installs and configures PostgreSQL, OVN Central, the LatticeVE controller (with
+a local `admin` account via `latticeve create-admin`), NFS exports, compute host
+packages, OVS/OVN, storage pools, zone/host bootstrap, and agent enrollment. It
+waits for the controller `/readyz` endpoint before making bootstrap API calls.
 
 To remove the VMs and their disks on the hypervisor:
 
@@ -106,19 +106,18 @@ shutdown is requested.
 
 ## Verifying the lab
 
-After `02-latticeve.yml` completes, check controller readiness, mint a short-lived
-admin JWT from `dev-idp`, and optionally run the live E2E suite from `../LatticeVE`:
+After `02-latticeve.yml` completes, check controller readiness, sign in to
+`https://192.168.1.190:8443/` with `admin` and the generated password in
+`/etc/latticeve/admin.pass` on `lve-ctrl`, create a personal `lve_ak_` API key
+under **API Keys**, and optionally run the live E2E suite from `../LatticeVE`:
 
 ```bash
 curl -sf --cacert /tmp/latticeve-dist/lab-ca.crt https://192.168.1.190:8443/readyz
 
-TOKEN=$(ssh root@192.168.1.190 \
-  '/usr/local/bin/latticeve-dev-idp mint /etc/latticeve/idp https://127.0.0.1:9443 latticeve-api admin 3600')
-
 LATTICEVE_E2E_CONFIRM=1 \
 LATTICEVE_E2E_URL=https://192.168.1.190:8443 \
 LATTICEVE_E2E_CA_FILE=/tmp/latticeve-dist/lab-ca.crt \
-LATTICEVE_E2E_TOKEN="$TOKEN" \
+LATTICEVE_E2E_TOKEN="lve_ak_..." \
   ../LatticeVE/scripts/test-live-e2e.sh
 ```
 
@@ -131,8 +130,8 @@ LATTICEVE_E2E_TOKEN="$TOKEN" \
   existing hosts whose controller state is still `discovered`. Existing enabled
   hosts with missing `/etc/latticeve/pki/agent.crt` or `agent.key` need their
   controller-side host state recovered before the playbook can re-enroll them.
-- The dev IdP and Lab Root CA private keys in `/etc/latticeve/pki` are
-  restricted to `root:root 0600`; the controller service reads only its runtime
+- The Lab Root CA private key in `/etc/latticeve/pki` and `/etc/latticeve/admin.pass`
+  are restricted to `root:root 0600`; the controller service reads only its runtime
   TLS and agent-CA material through group-readable files.
  - Compute hosts configure `ovn-bridge-mappings="physnet1:br-ex,external:br-ex"`
    so provider networks work with both the Setup Wizard default (`physnet1`) and
